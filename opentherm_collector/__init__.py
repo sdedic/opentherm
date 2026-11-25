@@ -1,0 +1,1 @@
+"""Timestamped OpenTherm capture collection."""

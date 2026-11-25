@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opentherm-collector"
+version = "0.2.0"
+description = "Import timestamped OpenTherm captures into SQLite or PostgreSQL"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.1,<4"]
+ssh = ["paramiko>=3.4,<5"]
+
+[project.scripts]
+opentherm-collector = "opentherm_collector.cli:main"
+
+[tool.setuptools.package-data]
+opentherm_collector = ["*.sql"]
+
+[tool.setuptools.packages.find]
+include = ["opentherm_collector*"]

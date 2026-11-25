@@ -1,0 +1,15 @@
+# Copy to ~/.config/systemd/user/ and replace PI_ADDRESS and /path/to/key.
+# Initialize the database and establish the SSH host key before starting.
+[Unit]
+Description=OpenTherm capture collector
+
+[Service]
+Type=simple
+WorkingDirectory=/space/svata/src/opentherm/collector
+ExecStart=/space/svata/src/opentherm/collector/.venv/bin/python -m opentherm_collector --database /space/svata/src/opentherm/collector/var/opentherm.sqlite3 ingest --ssh-host PI_ADDRESS --ssh-key /path/to/key
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
