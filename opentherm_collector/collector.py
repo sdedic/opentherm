@@ -77,6 +77,7 @@ class Collector:
         self.pending = {}
         self.observed = {}
         self._file_transaction = False
+        self._completed_source_only = False
         db.begin_import()
         try:
             previous = db.execute('SELECT source_uri FROM capture_streams WHERE id=?', (stream_id,)).fetchone()
@@ -84,14 +85,37 @@ class Collector:
                 has_files = db.execute('SELECT 1 FROM source_files WHERE stream_id=? LIMIT 1', (stream_id,)).fetchone()
                 has_minutes = db.execute('SELECT 1 FROM minute_records WHERE stream_id=? LIMIT 1', (stream_id,)).fetchone()
                 if has_files or has_minutes:
-                    raise ValueError(f'stream {stream_id!r} already belongs to a different source; choose a new --stream-id')
-                db.execute('UPDATE capture_streams SET source_uri=? WHERE id=?', (source.uri, stream_id))
+                    self._check_completed_source(source.list_files())
+                    self._completed_source_only = True
+                if not self._completed_source_only:
+                    db.execute('UPDATE capture_streams SET source_uri=? WHERE id=?', (source.uri, stream_id))
             db.execute('INSERT INTO capture_streams(id,source_uri) VALUES (?,?) ON CONFLICT(id) DO NOTHING',
                        (stream_id, source.uri))
             db.commit()
         except BaseException:
             db.rollback()
             raise
+
+    def _check_completed_source(self, files):
+        """Allow a different source selection to revisit verified completed files."""
+        if not files:
+            raise ValueError(f'stream {self.stream_id!r} already belongs to a different source; choose a new --stream-id')
+        for info in files:
+            row = self.db.execute(
+                'SELECT observed_size,committed_offset,identity,prefix_length,prefix_sha256,'
+                'anchor_length,anchor_sha256 FROM source_files '
+                'WHERE stream_id=? AND path=? AND completed=1',
+                (self.stream_id, info.path)).fetchone()
+            if row is None:
+                raise ValueError(f'stream {self.stream_id!r} already belongs to a different source; '
+                                 f'{info.path} is not already processed; choose a new --stream-id')
+            size, offset, identity, prefix_length, prefix_hash, anchor_length, anchor_hash = row
+            if info.size != size or offset != size or (identity and info.identity and identity != info.identity):
+                raise ChangedFile(f'completed source changed: {info.path}')
+            for start, length, expected in ((0, prefix_length, prefix_hash),
+                                             (offset-anchor_length, anchor_length, anchor_hash)):
+                if length and hashlib.sha256(self.source.read(info.path, start, length)).hexdigest() != expected:
+                    raise ChangedFile(f'completed source changed: {info.path}')
 
     @contextmanager
     def _write_transaction(self):
@@ -406,6 +430,9 @@ class Collector:
     def scan(self):
         counts = {'discovered': 0, 'bytes_read': 0, 'completed': 0, 'pending': 0, 'failed': 0}
         files = self.source.list_files()
+        if self._completed_source_only:
+            self._check_completed_source(files)
+            return counts
         paths = {f.path for f in files}
         # An unfinished checkpoint disappearing is a failure, not permission to
         # silently continue with the next file and lose its uncommitted minute.
