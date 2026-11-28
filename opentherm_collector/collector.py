@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+from pathlib import PurePosixPath
 import time
 
 from .database import DatabaseError, connect
@@ -100,17 +101,22 @@ class Collector:
         """Allow a different source selection to revisit verified completed files."""
         if not files:
             raise ValueError(f'stream {self.stream_id!r} already belongs to a different source; choose a new --stream-id')
+        completed = {}
+        for row in self.db.execute(
+                'SELECT path,observed_size,committed_offset,prefix_length,prefix_sha256,'
+                'anchor_length,anchor_sha256 FROM source_files WHERE stream_id=? AND completed=1',
+                (self.stream_id,)).fetchall():
+            completed.setdefault(PurePosixPath(row[0]).name, []).append(row[1:])
         for info in files:
-            row = self.db.execute(
-                'SELECT observed_size,committed_offset,identity,prefix_length,prefix_sha256,'
-                'anchor_length,anchor_sha256 FROM source_files '
-                'WHERE stream_id=? AND path=? AND completed=1',
-                (self.stream_id, info.path)).fetchone()
-            if row is None:
+            matches = completed.get(PurePosixPath(info.path).name, [])
+            if not matches:
                 raise ValueError(f'stream {self.stream_id!r} already belongs to a different source; '
                                  f'{info.path} is not already processed; choose a new --stream-id')
-            size, offset, identity, prefix_length, prefix_hash, anchor_length, anchor_hash = row
-            if info.size != size or offset != size or (identity and info.identity and identity != info.identity):
+            if len(matches) != 1:
+                raise ValueError(f'ambiguous completed filename: {PurePosixPath(info.path).name}')
+            size, offset, prefix_length, prefix_hash, anchor_length, anchor_hash = matches[0]
+            # Relocated copies have different paths and filesystem identities.
+            if info.size != size or offset != size:
                 raise ChangedFile(f'completed source changed: {info.path}')
             for start, length, expected in ((0, prefix_length, prefix_hash),
                                              (offset-anchor_length, anchor_length, anchor_hash)):

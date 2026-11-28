@@ -553,6 +553,42 @@ class IngestionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Collector(self.db,LocalSource(self.input,pattern='*.other'))
 
+    def test_completed_files_with_different_source_selection_are_skipped(self):
+        self.write(capture(frame(25,20*256)))
+        self.collector(complete=True).scan()
+        before=[self.db.execute(f'SELECT * FROM {table}').fetchall()
+                for table in ('capture_streams','source_files','minute_records')]
+        source=LocalSource(self.input,pattern='kotel.*.log')
+        collector=Collector(self.db,source,complete_files=True)
+        self.assertEqual(collector.scan()['bytes_read'],0)
+        self.assertEqual([self.db.execute(f'SELECT * FROM {table}').fetchall()
+                          for table in ('capture_streams','source_files','minute_records')],before)
+        self.write(capture(frame(25,30*256)),name='kotel.10.log')
+        with self.assertRaisesRegex(ValueError,'not already processed'):
+            collector.scan()
+
+    def test_changed_completed_file_is_not_skipped_for_another_origin(self):
+        path=self.write(capture(frame(25,20*256)))
+        self.collector(complete=True).scan()
+        path.write_text(capture(frame(25,30*256)))
+        with self.assertRaisesRegex(ValueError,'completed source changed'):
+            Collector(self.db,LocalSource(self.input,pattern='kotel.*.log'),complete_files=True)
+
+    def test_relocated_completed_files_match_by_filename(self):
+        original=self.write(capture(frame(25,20*256)))
+        self.collector(complete=True).scan()
+        relocated=self.root/'relocated'
+        relocated.mkdir()
+        moved=relocated/original.name
+        moved.write_bytes(original.read_bytes())
+        before=self.db.execute('SELECT * FROM source_files').fetchall()
+        collector=Collector(self.db,LocalSource(relocated),complete_files=True)
+        self.assertEqual(collector.scan()['bytes_read'],0)
+        self.assertEqual(self.db.execute('SELECT * FROM source_files').fetchall(),before)
+        moved.write_text(capture(frame(25,30*256)))
+        with self.assertRaisesRegex(ValueError,'completed source changed'):
+            collector.scan()
+
     def test_empty_stream_can_adopt_corrected_filename_pattern(self):
         Collector(self.db,LocalSource(self.input,pattern='wrong.*'))
         self.write(capture(frame(25,20*256)))

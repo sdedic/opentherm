@@ -393,3 +393,13 @@ latency sensitivity on a synthetic workload; it is not a prediction for another
 machine, archive, message density or network. Pipelining preserves file-level
 atomicity and synchronizes before commit so deferred database errors trigger
 rollback and replay.
+
+### Revisiting completed files
+
+A changed source URI (for example, a different filename pattern for the same
+input directory) can revisit files already completed in the selected stream.
+The collector matches their filenames (excluding directories), verifies sizes
+and prefix/checkpoint fingerprints, then skips them without changing the stream
+origin, measurements or checkpoints. New or unfinished files from a different
+origin still require a separate stream. Relocated copies are recognized despite different filesystem identities.
+Renamed files are not matched; ambiguous duplicate filenames are rejected.
