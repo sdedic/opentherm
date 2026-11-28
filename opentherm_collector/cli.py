@@ -32,6 +32,8 @@ def main(argv=None):
     parser.add_argument('--verbose', action='store_true')
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('init-db', help='initialize a fresh database')
+    clear = sub.add_parser('clear-db', help='delete all minute records and checkpoints; stop collectors first')
+    clear.add_argument('--yes', action='store_true', help='confirm permanent deletion of all collector data')
     for name in ('discover', 'ingest', 'watch', 'import'):
         command = sub.add_parser(name, help={
             'discover': 'list naturally ordered files without reading contents or opening a database',
@@ -55,18 +57,26 @@ def main(argv=None):
                              help='use legacy RSA authentication signatures for old SSH servers')
         command.add_argument('--remote-dir', default='/root')
         if name in ('ingest', 'watch', 'import'):
-            command.add_argument('--poll-seconds', type=nonnegative, default=2)
+            command.add_argument('--poll-seconds', type=nonnegative, default=45,
+                                 help='seconds between source scans (default: 45)')
             command.add_argument('--settle-seconds', type=nonnegative, default=2,
                                  help='unchanged observation interval before finalizing an older rotated file')
-            command.add_argument('--max-status-gap', type=nonnegative, default=120,
-                                 help='maximum seconds to carry a reported state forward; thereafter coverage is unknown')
+            command.add_argument('--max-status-gap', type=nonnegative, default=None,
+                                 help='optional legacy limit for state-duration inference; default: no expiry')
         if name in ('ingest', 'watch'):
             command.add_argument('--once', action='store_true', help='read currently available bytes once and exit; latest minute stays pending')
     args = parser.parse_args(argv)
+    if args.command == 'clear-db' and not args.yes:
+        parser.error('clear-db deletes all measurements and checkpoints; stop collectors and add --yes to confirm')
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format='%(asctime)s %(levelname)s %(message)s')
     source, db = None, None
     try:
+        if args.command == 'clear-db':
+            db = connect(args.database)
+            db.clear_data()
+            logging.info('Cleared all minute records, file checkpoints and capture streams; schema retained')
+            return 0
         if args.command == 'init-db':
             db = connect(args.database)
             logging.info('Initialized database schema v2 (%s)', db.backend)
@@ -88,7 +98,7 @@ def main(argv=None):
             print(json.dumps([dict(asdict(f), newest=i == len(files)-1) for i, f in enumerate(files)], indent=2))
             logging.info('Discovered %d matching files', len(files))
             return 0
-        if args.poll_seconds <= 0 or args.max_status_gap <= 0:
+        if args.poll_seconds <= 0 or (args.max_status_gap is not None and args.max_status_gap <= 0):
             parser.error('--poll-seconds and --max-status-gap must be greater than zero')
         db = connect(args.database)
         collector = Collector(db, source, args.stream_id, args.settle_seconds,

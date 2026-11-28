@@ -169,6 +169,24 @@ class SSHIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(SourceError,'known_hosts'):
             self.source.list_files()
 
+    def test_pipelined_read_ahead_supplies_checkpoint_probes(self):
+        data=bytes(range(256))*1641
+        (self.remote/'kotel.20.log').write_bytes(data)
+        self.source.list_files()
+        for offset in range(0,len(data),65536):
+            amount=min(65536,len(data)-offset)
+            self.assertEqual(self.source.read('/root/kotel.20.log',offset,amount),data[offset:offset+amount])
+            end=offset+amount
+            self.assertEqual(self.source.read('/root/kotel.20.log',end-64,64),data[end-64:end])
+        self.assertEqual(self.source.read_stats['opens'],1)
+        self.assertEqual(self.source.read_stats['requests'],1)
+        replacement=self.remote/'replacement.part'
+        replacement.write_bytes(b'q'*len(data))
+        replacement.replace(self.remote/'kotel.20.log')
+        self.source.list_files()
+        self.assertEqual(self.source.read('/root/kotel.20.log',0,64),b'q'*64)
+        self.assertEqual(self.source.read_stats['opens'],2)
+
 
 if __name__=='__main__':
     unittest.main()

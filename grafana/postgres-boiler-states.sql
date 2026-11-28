@@ -3,6 +3,6 @@
 -- Always display coverage: missing/unobserved time is not inactivity.
 SELECT time, ch_active_seconds, dhw_active_seconds,
        flame_on_seconds, status_known_seconds
-FROM grafana_boiler_states
+FROM gf_boiler_states
 WHERE $__timeFilter(time) AND stream_id = 'default'
 ORDER BY time;

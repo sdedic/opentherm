@@ -77,6 +77,12 @@ class SSHSource:
         self.client = None
         self.sftp = None
         self._last_listing = None
+        self._file_versions = {}
+        self._handle = None
+        self._handle_path = None
+        self._window = b''
+        self._window_offset = 0
+        self.read_stats = {'opens': 0, 'requests': 0, 'cache_hits': 0, 'bytes_received': 0}
         self.uri = f"ssh://{user}@{host}:{port}{directory}?pattern={pattern}"
 
     def _connect(self):
@@ -145,6 +151,12 @@ class SSHSource:
     def list_files(self):
         self._connect()
         try:
+            # Reopen by pathname on each scan so a replacement cannot be
+            # hidden by a handle that still refers to the previous inode.
+            if self._handle is not None:
+                handle, self._handle = self._handle, None
+                self._handle_path = None
+                handle.close()
             files = sorted(
                 (FileInfo(str(PurePosixPath(self.directory)/a.filename), a.st_size,
                           int(a.st_mtime)*1_000_000_000)
@@ -152,6 +164,11 @@ class SSHSource:
                  if fnmatch.fnmatchcase(a.filename, self.pattern) and stat.S_ISREG(a.st_mode)),
                 key=lambda f: natural_key(f.path))
             listing = tuple((f.path, f.size, f.mtime_ns) for f in files)
+            versions = {f.path: (f.size, f.mtime_ns) for f in files}
+            # A new scan must verify prefix/checkpoint bytes against the server,
+            # even when size and second-resolution mtime have not changed.
+            self._window = b''
+            self._file_versions = versions
             if listing != self._last_listing:
                 if files:
                     LOG.info('SSH discovery: %d matching files; newest=%s (%d bytes)',
@@ -167,14 +184,46 @@ class SSHSource:
     def read(self, path, offset, size):
         self._connect()
         try:
-            with self.sftp.open(path, "rb") as source:
-                source.seek(offset)
-                return source.read(size)
+            if path != self._handle_path:
+                if self._handle is not None:
+                    self._handle.close()
+                self._handle = self.sftp.open(path, 'rb')
+                self._handle_path = path
+                self._window = b''
+                self.read_stats['opens'] += 1
+            relative = offset-self._window_offset
+            if relative >= 0 and relative+size <= len(self._window):
+                self.read_stats['cache_hits'] += 1
+                return self._window[relative:relative+size]
+            self.read_stats['requests'] += 1
+            if size > 256:
+                # A bounded, in-memory window: usually the whole 10k-line file.
+                # Pipelining is limited for compatibility with small/old servers.
+                known_size = self._file_versions.get(path, (offset+size,))[0]
+                length = min(1024*1024, max(size, known_size-offset))
+                chunks = [(position, min(32768, offset+length-position))
+                          for position in range(offset, offset+length, 32768)]
+                data = b''.join(self._handle.readv(chunks, max_concurrent_prefetch_requests=4))
+                self._window_offset, self._window = offset, data
+            else:
+                # Fingerprint probes outside the window must reach the server.
+                self._handle.seek(offset)
+                data = self._handle.read(size)
+            self.read_stats['bytes_received'] += len(data)
+            return data[:size]
         except Exception as exc:
             self.close()
             raise SourceError(f"Cannot read SSH source {path} at {offset}: {exc}") from exc
 
     def close(self):
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            except Exception:
+                pass
+            self._handle = None
+        self._handle_path = None
+        self._window = b''
         if self.sftp is not None:
             try:
                 self.sftp.close()

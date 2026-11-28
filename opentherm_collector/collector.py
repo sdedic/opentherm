@@ -1,8 +1,10 @@
 """Checkpointed, direct-source ingestion of append-only rotating capture files."""
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import json
 import logging
 import time
 
@@ -58,6 +60,7 @@ class PendingFile:
     status_timestamp: object = None
     status_bits: int | None = None
     accounted_until: object = None
+    last_values: dict = field(default_factory=dict)
     version: int = 0
     buffer: bytes = b''
     minute: str | None = None
@@ -66,13 +69,14 @@ class PendingFile:
 
 class Collector:
     def __init__(self, db, source, stream_id='default', settle_seconds=2.0,
-                 complete_files=False, max_status_gap=120.0):
+                 complete_files=False, max_status_gap=None):
         self.db, self.source, self.stream_id = db, source, stream_id
         self.settle_seconds = settle_seconds
         self.complete_files = complete_files
         self.max_status_gap = max_status_gap
         self.pending = {}
         self.observed = {}
+        self._file_transaction = False
         db.begin_import()
         try:
             previous = db.execute('SELECT source_uri FROM capture_streams WHERE id=?', (stream_id,)).fetchone()
@@ -89,9 +93,37 @@ class Collector:
             db.rollback()
             raise
 
-    def _load(self, info):
+    @contextmanager
+    def _write_transaction(self):
+        if self._file_transaction:
+            yield
+            return
         self.db.begin_import()
         try:
+            yield
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    @contextmanager
+    def _file_import(self, closed):
+        if not closed:
+            yield
+            return
+        self.db.begin_import()
+        try:
+            # Keep writes queued until the next checkpoint read or file end.
+            # Synchronize before COMMIT so deferred errors roll back this file.
+            with self.db.pipeline():
+                yield
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def _load(self, info):
+        with self._write_transaction():
             row = self.db.execute('SELECT ' + ','.join(FILE_COLUMNS) +
                                   ' FROM source_files WHERE stream_id=? AND path=?',
                                   (self.stream_id, info.path)).fetchone()
@@ -104,18 +136,15 @@ class Collector:
                 file_id = self.db.insert_file(self.stream_id, info.path, info.identity)
                 row = (file_id, info.identity, 0, None, 0, None, 0, 0, 0, 0)
                 LOG.info('Discovered %s (%d bytes)', info.path, info.size)
-            context = self.db.execute('SELECT status_timestamp_utc,status_bits,accounted_until_utc,checkpoint_version '
+            context = self.db.execute('SELECT status_timestamp_utc,status_bits,accounted_until_utc,checkpoint_version,last_values '
                                       'FROM capture_streams WHERE id=?', (self.stream_id,)).fetchone()
-            self.db.commit()
-        except BaseException:
-            self.db.rollback()
-            raise
         r = dict(zip(FILE_COLUMNS, row))
         state = PendingFile(r['id'], r['committed_offset'], r['committed_lines'],
                            r['committed_offset'], r['committed_lines'],
                            r['prefix_length'], r['prefix_sha256'], r['anchor_length'],
                            r['anchor_sha256'], r['identity'], r['observed_size'], bool(r['completed']))
-        state.status_timestamp, state.status_bits, state.accounted_until, state.version = context
+        state.status_timestamp, state.status_bits, state.accounted_until, state.version = context[:4]
+        state.last_values = json.loads(context[4]) if context[4] else {}
         return state
 
     def _validate(self, info, state):
@@ -141,7 +170,7 @@ class Collector:
         # Persist identity/size even if no complete minute is ready. No sensor counts.
         self.db.execute('UPDATE source_files SET observed_size=?,mtime_ns=?,prefix_length=?,prefix_sha256=? WHERE id=?',
                         (info.size, info.mtime_ns, state.prefix_length, state.prefix_sha256, state.file_id))
-        if self.db.backend == 'sqlite':
+        if not self._file_transaction and self.db.backend == 'sqlite':
             self.db.commit()
 
     def _accept_line(self, info, state, raw, end_offset):
@@ -177,16 +206,33 @@ class Collector:
         sums, numbers = {}, {}
         last_stamp = observed_until
         status_samples = []
-        self.db.begin_import()
-        try:
-            checkpoint = self.db.execute('SELECT committed_offset,completed FROM source_files WHERE id=?',
-                                         (state.file_id,)).fetchone()
-            if checkpoint != (state.checkpoint, int(state.completed)):
+        minute_status = None
+        carry = dict(state.last_values)
+        pipeline = nullcontext() if self._file_transaction else self.db.pipeline()
+        with self._write_transaction(), pipeline:
+            # Read both guards together: each synchronous fetch costs a network
+            # round trip, even inside a file-level transaction.
+            checkpoint = self.db.execute(
+                'SELECT f.committed_offset,f.completed,s.checkpoint_version '
+                'FROM source_files AS f JOIN capture_streams AS s ON s.id=f.stream_id '
+                'WHERE f.id=? AND s.id=?', (state.file_id, self.stream_id)).fetchone()
+            if checkpoint is None or checkpoint[:2] != (state.checkpoint, int(state.completed)):
                 raise CheckpointConflict(f'checkpoint advanced for {info.path}; retrying')
-            version = self.db.execute('SELECT checkpoint_version FROM capture_streams WHERE id=?',
-                                      (self.stream_id,)).fetchone()[0]
-            if version != state.version:
+            if checkpoint[2] != state.version:
                 raise CheckpointConflict(f'stream {self.stream_id} advanced; retrying')
+            if state.minute:
+                if not carry:
+                    carry = self._seed_values(state)
+                self._fill_gap(state, carry)
+                # An inherited value must not block a real reading in a later
+                # fragment of this same minute. Remember only the current bucket.
+                measured = set(carry.get('measured', ())) if carry.get('minute') == state.minute else set()
+                inherited_status = carry.get('status')
+                first_status = next((r for _, _, _, r, _ in state.records
+                                     if r and r['kind'] == 'message' and r['validation_errors'] == 0
+                                     and r['marker'] == 'B' and r['message_type'] == 4 and r['data_id'] == 0), None)
+                if inherited_status is not None and (first_status is None or epoch(first_status['timestamp_utc']) > epoch(state.minute)):
+                    minute_status = inherited_status
             for number, _, line, record, reason in state.records:
                 if record is None:
                     counts['rejected'] += 1
@@ -204,6 +250,8 @@ class Collector:
                     LOG.warning('%s:%d: validation_errors=%d', info.path, number, record['validation_errors'])
                 if good and data_id == 0 and record['marker'] == 'B' and msg_type == 4:
                     status_samples.append((record['timestamp_utc'], record['data_value'] & 255))
+                    minute_status = (minute_status or 0) | record['data_value']
+                    carry['status'] = record['data_value']
                 if good and data_id in SIGNALS and record['marker'] == 'B' and msg_type in (4, 5):
                     column = SIGNALS[data_id]
                     value = record['data_value']
@@ -212,40 +260,100 @@ class Collector:
                         value /= 256.0
                     sums[column] = sums.get(column, 0.0) + value
                     numbers[column] = numbers.get(column, 0) + 1
+                    carry[column] = value
             if state.minute:
-                values = [sums[c]/numbers[c] if c in numbers else None for c in AVERAGES]
+                values = [sums[c]/numbers[c] if c in numbers else carry.get(c) for c in AVERAGES]
+                updates = ','.join(f'{c}=excluded.{c}' if c not in measured else
+                                   f'{c}=COALESCE(minute_records.{c},excluded.{c})' for c in AVERAGES)
                 sql = ('INSERT INTO minute_records(stream_id,minute_utc,' + ','.join(AVERAGES) + ') VALUES (' +
-                       ','.join('?' for _ in range(2+len(AVERAGES))) + ') ON CONFLICT(stream_id,minute_utc) DO UPDATE SET ' +
-                       ','.join(f'{c}=COALESCE(minute_records.{c},excluded.{c})' for c in AVERAGES))
+                       ','.join('?' for _ in range(2+len(AVERAGES))) + ') ON CONFLICT(stream_id,minute_utc) DO UPDATE SET ' + updates)
                 self.db.execute(sql, (self.stream_id, state.minute, *values))
+                carry['minute'] = state.minute
+                carry['measured'] = sorted(measured | numbers.keys())
+                if minute_status is not None:
+                    self.db.execute('UPDATE minute_records SET status=COALESCE(status,0) | ? '
+                                    'WHERE stream_id=? AND minute_utc=?',
+                                    (minute_status, self.stream_id, state.minute))
                 new_status, new_bits, accounted = self._summarize_states(
                     state, last_stamp or state.minute, status_samples)
             else:
                 new_status, new_bits, accounted = state.status_timestamp, state.status_bits, state.accounted_until
             self.db.execute('UPDATE capture_streams SET status_timestamp_utc=?,status_bits=?,accounted_until_utc=?,'
-                            'checkpoint_version=checkpoint_version+1 WHERE id=?',
-                            (new_status, new_bits, accounted, self.stream_id))
+                            'last_values=?,checkpoint_version=checkpoint_version+1 WHERE id=?',
+                            (new_status, new_bits, accounted, json.dumps(carry), self.stream_id))
             self.db.execute('UPDATE source_files SET committed_offset=?,committed_lines=?,anchor_length=?,anchor_sha256=?,'
                             'completed=?,message_count=message_count+?,event_count=event_count+?,rejected_count=rejected_count+?,invalid_count=invalid_count+?,'
                             'updated_at=CURRENT_TIMESTAMP WHERE id=?',
                             (end, lines, anchor_length, hashlib.sha256(anchor).hexdigest(), int(complete),
                              counts['message'], counts['event'], counts['rejected'], counts['invalid'], state.file_id))
-            self.db.commit()
-        except BaseException:
-            self.db.rollback()
-            raise
         if state.records:
-            LOG.info('%s: committed through line %d, byte %d, minute %s; %s',
-                     info.path, lines, end, state.minute or '-', counts)
+            log = LOG.debug if self._file_transaction else LOG.info
+            log('%s: %s through line %d, byte %d, minute %s; %s',
+                info.path, 'prepared' if self._file_transaction else 'committed',
+                lines, end, state.minute or '-', counts)
         if complete:
-            LOG.info('Completed %s', info.path)
+            LOG.debug('Prepared completion of %s', info.path)
         state.checkpoint, state.committed_lines = end, lines
         state.anchor_length, state.anchor_sha256 = anchor_length, hashlib.sha256(anchor).hexdigest()
         state.completed = complete
         state.status_timestamp, state.status_bits, state.accounted_until = new_status, new_bits, accounted
+        state.last_values = carry
         state.version += 1
         state.records.clear()
         state.minute = None
+
+    def _seed_values(self, state):
+        """Bootstrap an old/no checkpoint from preceding DB values across streams.
+
+        A minute mean/OR is only a best available seed when no exact last-sample
+        checkpoint exists. Never seed a historical import from future rows.
+        """
+        carry = {}
+        status_minute = None
+        for column in (*AVERAGES, 'status'):
+            row = self.db.execute(f'SELECT {column},minute_utc FROM minute_records '
+                                  f'WHERE minute_utc<? AND {column} IS NOT NULL '
+                                  'ORDER BY minute_utc DESC, CASE WHEN stream_id=? THEN 0 ELSE 1 END,stream_id LIMIT 1',
+                                  (state.minute, self.stream_id)).fetchone()
+            if row:
+                carry[column] = row[0]
+                if column == 'status':
+                    status_minute = row[1]
+        # During an upgrade a rotated file can continue a minute already
+        # present in SQL. Preserve its established means as the old importer
+        # did; their original last samples/provenance cannot be reconstructed.
+        current = self.db.execute('SELECT ' + ','.join((*AVERAGES, 'status')) +
+                                  ' FROM minute_records WHERE stream_id=? AND minute_utc=?',
+                                  (self.stream_id, state.minute)).fetchone()
+        if current and state.version:
+            carry.update({c: v for c, v in zip((*AVERAGES, 'status'), current) if v is not None})
+            carry['minute'] = state.minute
+            carry['measured'] = [c for c, v in zip(AVERAGES, current) if v is not None]
+            if current[-1] is not None:
+                status_minute = state.minute
+        if state.status_bits is not None:
+            # Old checkpoints retain the exact low byte, unlike a minute OR.
+            carry['status'] = (carry.get('status', 0) & 0xFF00) | state.status_bits
+        elif 'status' in carry:
+            state.status_timestamp = status_minute
+            state.status_bits = carry['status'] & 255
+        return carry
+
+    def _fill_gap(self, state, carry):
+        """Extend committed history only as far as the next observed minute."""
+        if not state.accounted_until:
+            return
+        target = state.minute
+        cursor = epoch(state.accounted_until)
+        while cursor < epoch(target):
+            state.minute = iso((cursor // 60) * 60)
+            self.db.execute('INSERT INTO minute_records(stream_id,minute_utc,' + ','.join(AVERAGES) +
+                            ',status) VALUES (' + ','.join('?' for _ in range(3+len(AVERAGES))) +
+                            ') ON CONFLICT(stream_id,minute_utc) DO NOTHING',
+                            (self.stream_id, state.minute, *(carry.get(c) for c in AVERAGES), carry.get('status')))
+            _, _, state.accounted_until = self._summarize_states(state, target, [])
+            cursor = epoch(state.accounted_until)
+        state.minute = target
 
     def _summarize_states(self, state, observed_until, status_samples):
         """Add only the unaccounted timeline; retain one restart state, no frames."""
@@ -259,10 +367,11 @@ class Collector:
         samples = ([previous] if previous else []) + [
             r for r in status_samples if previous is None or epoch(r[0]) >= epoch(previous[0])]
         known, durations, starts = 0.0, [0.0, 0.0, 0.0], 0
+        changes = [0, 0, 0]
         for i, (stamp, bits) in enumerate(samples):
             stamp = epoch(stamp)
             next_stamp = epoch(samples[i+1][0]) if i+1 < len(samples) else stop
-            left, right = max(left_bound, stamp), min(stop, next_stamp, stamp+self.max_status_gap)
+            left, right = max(left_bound, stamp), min(stop, next_stamp, stamp+self.max_status_gap if self.max_status_gap is not None else stop)
             if right > left:
                 known += right-left
                 for j, bit in enumerate((2, 4, 8)):
@@ -271,17 +380,25 @@ class Collector:
             is_new = previous is None or i > 0
             if is_new and i and left_bound <= stamp < start+60 and stamp <= stop:
                 before_stamp, before_bits = samples[i-1]
-                if stamp-epoch(before_stamp) <= self.max_status_gap and not (before_bits & 8) and bits & 8:
-                    starts += 1
+                if self.max_status_gap is None or stamp-epoch(before_stamp) <= self.max_status_gap:
+                    for j, bit in enumerate((2, 4, 8)):
+                        if (before_bits ^ bits) & bit:
+                            changes[j] += 1
+                    if not (before_bits & 8) and bits & 8:
+                        starts += 1
         self.db.execute(
             'UPDATE minute_records SET '
             'ch_active_seconds=CASE WHEN status_known_seconds+?>0 THEN COALESCE(ch_active_seconds,0)+? ELSE NULL END,'
             'dhw_active_seconds=CASE WHEN status_known_seconds+?>0 THEN COALESCE(dhw_active_seconds,0)+? ELSE NULL END,'
             'flame_on_seconds=CASE WHEN status_known_seconds+?>0 THEN COALESCE(flame_on_seconds,0)+? ELSE NULL END,'
             'burner_starts=CASE WHEN status_known_seconds+?>0 OR ?>0 THEN COALESCE(burner_starts,0)+? ELSE NULL END,'
+            'ch_changes=CASE WHEN status_known_seconds+?>0 OR ?>0 THEN COALESCE(ch_changes,0)+? ELSE NULL END,'
+            'dhw_changes=CASE WHEN status_known_seconds+?>0 OR ?>0 THEN COALESCE(dhw_changes,0)+? ELSE NULL END,'
+            'flame_changes=CASE WHEN status_known_seconds+?>0 OR ?>0 THEN COALESCE(flame_changes,0)+? ELSE NULL END,'
             'status_known_seconds=status_known_seconds+? WHERE stream_id=? AND minute_utc=?',
-            (known,durations[0],known,durations[1],known,durations[2],known,len(status_samples),starts,known,
-             self.stream_id,state.minute))
+            (known,durations[0],known,durations[1],known,durations[2],known,len(samples),starts,
+             known,len(samples),changes[0],known,len(samples),changes[1],
+             known,len(samples),changes[2],known,self.stream_id,state.minute))
         new_status, new_bits = samples[-1] if samples else (state.status_timestamp,state.status_bits)
         accounted = max(stop, epoch(state.accounted_until) if state.accounted_until else stop)
         return new_status, new_bits, iso(accounted)
@@ -299,50 +416,70 @@ class Collector:
                 raise ChangedFile(f'unfinished source disappeared: {path}')
         now = time.monotonic()
         for i, info in enumerate(files):
+            cached = self.pending.get(info.path)
+            if cached and cached.completed:
+                old_sig = self.observed.get(info.path, (None, None))[0]
+                same_identity = not (cached.identity and info.identity) or cached.identity == info.identity
+                if old_sig == (info.size, info.mtime_ns) and same_identity:
+                    continue
+            last_sig, since = self.observed.get(info.path, (None, now))
+            sig = (info.size, info.mtime_ns)
+            since = since if sig == last_sig else now
+            self.observed[info.path] = (sig, since)
+            old_enough = time.time()-info.mtime_ns/1_000_000_000 >= self.settle_seconds
+            closed = self.complete_files or (i < len(files)-1 and
+                     (now-since >= self.settle_seconds or old_enough))
+            self._file_transaction = closed
+            file_started = time.perf_counter()
+            bytes_before = counts['bytes_read']
             try:
-                if info.path not in self.pending:
-                    state = self._load(info)
-                    self.pending[info.path] = state
-                    counts['discovered'] += 1
-                state = self.pending[info.path]
-                last_sig, since = self.observed.get(info.path, (None, now))
-                sig = (info.size, info.mtime_ns)
-                since = since if sig == last_sig else now
-                self.observed[info.path] = (sig, since)
-                same_identity = not (state.identity and info.identity) or state.identity == info.identity
-                if state.completed and last_sig == sig and same_identity:
-                    continue
-                self._validate(info, state)
-                if state.completed:
-                    continue
-                closed = self.complete_files or (i < len(files)-1 and now-since >= self.settle_seconds)
-                while state.read_offset < info.size:
-                    amount = min(CHUNK_SIZE, info.size-state.read_offset)
-                    chunk = self.source.read(info.path, state.read_offset, amount)
-                    if not chunk:
-                        raise ChangedFile(f'source became shorter while reading: {info.path}')
-                    state.read_offset += len(chunk)
-                    counts['bytes_read'] += len(chunk)
-                    state.buffer += chunk
-                    while b'\n' in state.buffer:
-                        raw, state.buffer = state.buffer.split(b'\n', 1)
-                        if len(raw) > MAX_LINE_BYTES:
+                with self._file_import(closed):
+                    if info.path not in self.pending:
+                        state = self._load(info)
+                        self.pending[info.path] = state
+                        counts['discovered'] += 1
+                    state = self.pending[info.path]
+                    self._validate(info, state)
+                    if state.completed:
+                        continue
+                    while state.read_offset < info.size:
+                        amount = min(CHUNK_SIZE, info.size-state.read_offset)
+                        chunk = self.source.read(info.path, state.read_offset, amount)
+                        if not chunk:
+                            raise ChangedFile(f'source became shorter while reading: {info.path}')
+                        state.read_offset += len(chunk)
+                        counts['bytes_read'] += len(chunk)
+                        state.buffer += chunk
+                        while b'\n' in state.buffer:
+                            raw, state.buffer = state.buffer.split(b'\n', 1)
+                            if len(raw) > MAX_LINE_BYTES:
+                                raise ChangedFile(f'line exceeds {MAX_LINE_BYTES} bytes: {info.path}')
+                            end = state.read_offset-len(state.buffer)
+                            self._accept_line(info, state, raw+b'\n', end)
+                        if len(state.buffer) > MAX_LINE_BYTES:
                             raise ChangedFile(f'line exceeds {MAX_LINE_BYTES} bytes: {info.path}')
-                        end = state.read_offset-len(state.buffer)
-                        self._accept_line(info, state, raw+b'\n', end)
-                    if len(state.buffer) > MAX_LINE_BYTES:
-                        raise ChangedFile(f'line exceeds {MAX_LINE_BYTES} bytes: {info.path}')
+                    if closed:
+                        if state.buffer:
+                            self._accept_line(info, state, state.buffer, state.read_offset)
+                            state.buffer = b''
+                        self._flush(info, state, complete=True)
+                elapsed = time.perf_counter() - file_started
+                file_bytes = counts['bytes_read'] - bytes_before
+                LOG.info('%s: committed file pass through line %d, byte %d%s; %.3fs, %.1f KiB/s',
+                         info.path, state.committed_lines, state.checkpoint,
+                         ' (completed)' if closed else ' (active; unfinished minute pending)',
+                         elapsed, file_bytes / max(elapsed, 1e-9) / 1024)
+                if hasattr(self.source, 'read_stats'):
+                    LOG.debug('Source read counters (cumulative): %s', self.source.read_stats)
                 if closed:
-                    if state.buffer:
-                        self._accept_line(info, state, state.buffer, state.read_offset)
-                        state.buffer = b''
-                    self._flush(info, state, complete=True)
                     counts['completed'] += 1
                 else:
                     counts['pending'] += 1
                     break  # Preserve file priority until rotation is confirmed.
-            except (OSError, ValueError, DatabaseError):
+            except BaseException as exc:
                 self.pending.pop(info.path, None)
+                if not isinstance(exc, (OSError, ValueError, DatabaseError)):
+                    raise
                 LOG.exception('Could not ingest %s; checkpoint retained for retry', info.path)
                 counts['failed'] += 1
                 break  # Do not advance to newer files after a source failure.
