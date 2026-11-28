@@ -78,50 +78,27 @@ class Collector:
         self.pending = {}
         self.observed = {}
         self._file_transaction = False
-        self._completed_source_only = False
         db.begin_import()
         try:
             previous = db.execute('SELECT source_uri FROM capture_streams WHERE id=?', (stream_id,)).fetchone()
-            if previous and previous[0] != source.uri:
-                has_files = db.execute('SELECT 1 FROM source_files WHERE stream_id=? LIMIT 1', (stream_id,)).fetchone()
-                has_minutes = db.execute('SELECT 1 FROM minute_records WHERE stream_id=? LIMIT 1', (stream_id,)).fetchone()
-                if has_files or has_minutes:
-                    self._check_completed_source(source.list_files())
-                    self._completed_source_only = True
-                if not self._completed_source_only:
-                    db.execute('UPDATE capture_streams SET source_uri=? WHERE id=?', (source.uri, stream_id))
-            db.execute('INSERT INTO capture_streams(id,source_uri) VALUES (?,?) ON CONFLICT(id) DO NOTHING',
+            rows = db.execute('SELECT id,path FROM source_files WHERE stream_id=?', (stream_id,)).fetchall()
+            names = [PurePosixPath(path).name for _, path in rows]
+            if len(names) != len(set(names)):
+                raise ValueError('duplicate filenames in stream; resolve conflicting checkpoints before importing')
+            for (file_id, path), name in zip(rows, names):
+                if path != name:
+                    db.execute('UPDATE source_files SET path=? WHERE id=?', (name, file_id))
+            if previous and previous[0].split('?')[0] != source.uri.split('?')[0]:
+                # Directory/transport is metadata, not capture identity. Verify
+                # relocated bytes against their fingerprints before advancing.
+                db.execute('UPDATE source_files SET identity=NULL WHERE stream_id=?', (stream_id,))
+            db.execute('INSERT INTO capture_streams(id,source_uri) VALUES (?,?) '
+                       'ON CONFLICT(id) DO UPDATE SET source_uri=excluded.source_uri',
                        (stream_id, source.uri))
             db.commit()
         except BaseException:
             db.rollback()
             raise
-
-    def _check_completed_source(self, files):
-        """Allow a different source selection to revisit verified completed files."""
-        if not files:
-            raise ValueError(f'stream {self.stream_id!r} already belongs to a different source; choose a new --stream-id')
-        completed = {}
-        for row in self.db.execute(
-                'SELECT path,observed_size,committed_offset,prefix_length,prefix_sha256,'
-                'anchor_length,anchor_sha256 FROM source_files WHERE stream_id=? AND completed=1',
-                (self.stream_id,)).fetchall():
-            completed.setdefault(PurePosixPath(row[0]).name, []).append(row[1:])
-        for info in files:
-            matches = completed.get(PurePosixPath(info.path).name, [])
-            if not matches:
-                raise ValueError(f'stream {self.stream_id!r} already belongs to a different source; '
-                                 f'{info.path} is not already processed; choose a new --stream-id')
-            if len(matches) != 1:
-                raise ValueError(f'ambiguous completed filename: {PurePosixPath(info.path).name}')
-            size, offset, prefix_length, prefix_hash, anchor_length, anchor_hash = matches[0]
-            # Relocated copies have different paths and filesystem identities.
-            if info.size != size or offset != size:
-                raise ChangedFile(f'completed source changed: {info.path}')
-            for start, length, expected in ((0, prefix_length, prefix_hash),
-                                             (offset-anchor_length, anchor_length, anchor_hash)):
-                if length and hashlib.sha256(self.source.read(info.path, start, length)).hexdigest() != expected:
-                    raise ChangedFile(f'completed source changed: {info.path}')
 
     @contextmanager
     def _write_transaction(self):
@@ -156,14 +133,14 @@ class Collector:
         with self._write_transaction():
             row = self.db.execute('SELECT ' + ','.join(FILE_COLUMNS) +
                                   ' FROM source_files WHERE stream_id=? AND path=?',
-                                  (self.stream_id, info.path)).fetchone()
+                                  (self.stream_id, PurePosixPath(info.path).name)).fetchone()
             if not row:
                 existing = self.db.execute('SELECT path FROM source_files WHERE stream_id=?',
                                            (self.stream_id,)).fetchall()
-                if existing and natural_key(info.path) < max(natural_key(r[0]) for r in existing):
+                if existing and natural_key(PurePosixPath(info.path).name) < max(natural_key(r[0]) for r in existing):
                     raise ChangedFile('older file appeared before the committed rotation sequence: '
                                       f'{info.path}; import a complete ordered archive into a fresh stream')
-                file_id = self.db.insert_file(self.stream_id, info.path, info.identity)
+                file_id = self.db.insert_file(self.stream_id, PurePosixPath(info.path).name, info.identity)
                 row = (file_id, info.identity, 0, None, 0, None, 0, 0, 0, 0)
                 LOG.info('Discovered %s (%d bytes)', info.path, info.size)
             context = self.db.execute('SELECT status_timestamp_utc,status_bits,accounted_until_utc,checkpoint_version,last_values '
@@ -436,10 +413,9 @@ class Collector:
     def scan(self):
         counts = {'discovered': 0, 'bytes_read': 0, 'completed': 0, 'pending': 0, 'failed': 0}
         files = self.source.list_files()
-        if self._completed_source_only:
-            self._check_completed_source(files)
-            return counts
-        paths = {f.path for f in files}
+        paths = {PurePosixPath(f.path).name for f in files}
+        if len(paths) != len(files):
+            raise ValueError('duplicate filenames in input source')
         # An unfinished checkpoint disappearing is a failure, not permission to
         # silently continue with the next file and lose its uncommitted minute.
         unfinished = self.db.execute('SELECT path FROM source_files WHERE stream_id=? AND completed=0',

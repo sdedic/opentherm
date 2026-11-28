@@ -115,7 +115,7 @@ class IngestionTests(unittest.TestCase):
         self.write(capture(frame(25,60*256))+capture(frame(28,45*256))+capture(frame(17,50*256)),name='kotel.10.log')
         self.assertEqual(self.collector(complete=True).scan()['failed'],0)
         self.assertEqual(self.db.execute('SELECT flow_temperature,return_temperature,modulation FROM minute_records').fetchone(),(20,45,0))
-        self.assertEqual(self.db.execute('SELECT path FROM source_files ORDER BY id').fetchone()[0],str(self.input/'kotel.2.log'))
+        self.assertEqual(self.db.execute('SELECT path FROM source_files ORDER BY id').fetchone()[0],'kotel.2.log')
 
     def test_eof_is_not_rotation(self):
         self.write(capture(frame(25,20*256)))
@@ -550,8 +550,7 @@ class IngestionTests(unittest.TestCase):
         self.collector(complete=True).scan()
         Collector(self.db,self.source,stream_id='other',complete_files=True).scan()
         self.assertEqual(self.count('minute_records'),2)
-        with self.assertRaises(ValueError):
-            Collector(self.db,LocalSource(self.input,pattern='*.other'))
+        Collector(self.db,LocalSource(self.input,pattern='*.other'))
 
     def test_completed_files_with_different_source_selection_are_skipped(self):
         self.write(capture(frame(25,20*256)))
@@ -561,18 +560,18 @@ class IngestionTests(unittest.TestCase):
         source=LocalSource(self.input,pattern='kotel.*.log')
         collector=Collector(self.db,source,complete_files=True)
         self.assertEqual(collector.scan()['bytes_read'],0)
-        self.assertEqual([self.db.execute(f'SELECT * FROM {table}').fetchall()
-                          for table in ('capture_streams','source_files','minute_records')],before)
+        self.assertEqual(self.db.execute('SELECT * FROM source_files').fetchall(),before[1])
+        self.assertEqual(self.db.execute('SELECT * FROM minute_records').fetchall(),before[2])
         self.write(capture(frame(25,30*256)),name='kotel.10.log')
-        with self.assertRaisesRegex(ValueError,'not already processed'):
-            collector.scan()
+        self.assertEqual(collector.scan()['failed'],0)
+        self.assertEqual(self.count('minute_records'),1)
 
     def test_changed_completed_file_is_not_skipped_for_another_origin(self):
         path=self.write(capture(frame(25,20*256)))
         self.collector(complete=True).scan()
         path.write_text(capture(frame(25,30*256)))
-        with self.assertRaisesRegex(ValueError,'completed source changed'):
-            Collector(self.db,LocalSource(self.input,pattern='kotel.*.log'),complete_files=True)
+        collector=Collector(self.db,LocalSource(self.input,pattern='kotel.*.log'),complete_files=True)
+        self.assertEqual(collector.scan()['failed'],1)
 
     def test_relocated_completed_files_match_by_filename(self):
         original=self.write(capture(frame(25,20*256)))
@@ -584,10 +583,26 @@ class IngestionTests(unittest.TestCase):
         before=self.db.execute('SELECT * FROM source_files').fetchall()
         collector=Collector(self.db,LocalSource(relocated),complete_files=True)
         self.assertEqual(collector.scan()['bytes_read'],0)
-        self.assertEqual(self.db.execute('SELECT * FROM source_files').fetchall(),before)
+        self.assertEqual(self.db.execute('SELECT committed_offset,committed_lines FROM source_files').fetchone(),(41,1))
         moved.write_text(capture(frame(25,30*256)))
-        with self.assertRaisesRegex(ValueError,'completed source changed'):
-            collector.scan()
+        self.assertEqual(collector.scan()['failed'],1)
+
+    def test_moved_source_resumes_legacy_checkpoint_and_imports_new_files(self):
+        original=self.write(capture(frame(25,20*256))+capture(frame(25,30*256),minute=1))
+        self.collector().scan()
+        # Simulate a database created before basename checkpoint identities.
+        self.db.execute('UPDATE source_files SET path=?',(str(original),))
+        self.db.commit()
+        moved=self.root/'moved'
+        moved.mkdir()
+        (moved/original.name).write_bytes(original.read_bytes())
+        (moved/'kotel.10.log').write_text(capture(frame(25,40*256),minute=2))
+        collector=Collector(self.db,LocalSource(moved),complete_files=True)
+        self.assertEqual(collector.scan()['failed'],0)
+        self.assertEqual(self.db.execute('SELECT path FROM source_files ORDER BY id').fetchall(),
+                         [('kotel.2.log',),('kotel.10.log',)])
+        self.assertEqual(self.db.execute('SELECT flow_temperature FROM minute_records ORDER BY minute_utc').fetchall(),
+                         [(20,),(30,),(40,)])
 
     def test_empty_stream_can_adopt_corrected_filename_pattern(self):
         Collector(self.db,LocalSource(self.input,pattern='wrong.*'))

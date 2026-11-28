@@ -394,12 +394,13 @@ machine, archive, message density or network. Pipelining preserves file-level
 atomicity and synchronizes before commit so deferred database errors trigger
 rollback and replay.
 
-### Revisiting completed files
+### File and stream identity
 
-A changed source URI (for example, a different filename pattern for the same
-input directory) can revisit files already completed in the selected stream.
-The collector matches their filenames (excluding directories), verifies sizes
-and prefix/checkpoint fingerprints, then skips them without changing the stream
-origin, measurements or checkpoints. New or unfinished files from a different
-origin still require a separate stream. Relocated copies are recognized despite different filesystem identities.
-Renamed files are not matched; ambiguous duplicate filenames are rejected.
+The stream ID and bare filename identify a checkpoint. Directory paths and
+source URIs are not identity checks: moving a capture directory can resume
+unfinished files and import new rotated files in the same stream. `source_uri`
+records the current location as metadata; `source_files.path` stores only the
+filename. Existing full paths are converted on collector startup transactionally.
+Duplicate filenames within a stream or input selection are rejected.
+Sizes and prefix/checkpoint fingerprints still detect changed or truncated data.
+Use distinct stream IDs for independent captures that reuse filenames.
