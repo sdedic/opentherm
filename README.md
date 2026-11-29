@@ -313,6 +313,11 @@ sockets. Without these settings, the corresponding tests are skipped.
 
 ### Import performance
 
+At startup, import logs name each file as its checkpoint is checked and report
+whether it is fully imported, partially imported (resuming), or not imported yet,
+including the checkpoint line/byte position and current file size. In watch mode,
+these checks are logged when a file's checkpoint is first loaded, not on every poll.
+
 Normal import logs include elapsed seconds and KiB/s for each file pass, including
 source reads, parsing, database work and commit. Rates count newly read content;
 checkpoint fingerprint probes are not included in the byte count. With `--verbose`,

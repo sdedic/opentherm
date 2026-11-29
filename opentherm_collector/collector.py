@@ -130,10 +130,12 @@ class Collector:
             raise
 
     def _load(self, info):
+        LOG.info('%s: checking import checkpoint', info.path)
         with self._write_transaction():
             row = self.db.execute('SELECT ' + ','.join(FILE_COLUMNS) +
                                   ' FROM source_files WHERE stream_id=? AND path=?',
                                   (self.stream_id, PurePosixPath(info.path).name)).fetchone()
+            has_checkpoint = row is not None
             if not row:
                 existing = self.db.execute('SELECT path FROM source_files WHERE stream_id=?',
                                            (self.stream_id,)).fetchall()
@@ -152,6 +154,11 @@ class Collector:
                            r['anchor_sha256'], r['identity'], r['observed_size'], bool(r['completed']))
         state.status_timestamp, state.status_bits, state.accounted_until, state.version = context[:4]
         state.last_values = json.loads(context[4]) if context[4] else {}
+        status = ('fully imported' if state.completed else
+                  'partially imported; resuming' if has_checkpoint else
+                  'not imported; starting from beginning')
+        LOG.info('%s: %s (checkpoint at line %d, byte %d; file size %d bytes)',
+                 info.path, status, state.committed_lines, state.checkpoint, info.size)
         return state
 
     def _validate(self, info, state):
