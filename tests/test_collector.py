@@ -1044,6 +1044,35 @@ class PostgresIngestionTests(IngestionTests):
         self.addCleanup(self.clean_schema)
         return url+('&' if '?' in url else '?')+'options='+quote('-csearch_path='+self.schema)
 
+    def test_stats_time_filters_use_bucket_indexes_after_upgrade(self):
+        # Simulate an existing database without bucket indexes. Reconnecting
+        # must preserve custom view dependencies and install both indexes.
+        for period in ('hourly', 'daily'):
+            self.db.execute(f'DROP INDEX minute_records_{period}_time')
+        self.db.execute('CREATE VIEW custom_hourly AS SELECT * FROM hourly_stats')
+        self.db.execute("INSERT INTO capture_streams(id,source_uri) VALUES ('default','test')")
+        self.db.execute("INSERT INTO minute_records(stream_id,minute_utc,outside_temperature) "
+                        "SELECT 'default',t,10 FROM generate_series("
+                        "'2021-10-01T00:00:00Z'::timestamptz,"
+                        "'2021-10-31T23:59:00Z'::timestamptz,interval '1 minute') t")
+        self.db.commit()
+        self.db.close()
+        self.db=connect(self.database)
+        self.db.execute('ANALYZE minute_records')
+        self.db.execute("SET TIME ZONE 'Europe/Prague'")
+        for period, end, minutes in [('hourly','2021-10-31T01:00:00Z',60),
+                                     ('daily','2021-11-01T00:00:00Z',1440)]:
+            query=(f"SELECT time,minute_count FROM {period}_stats WHERE stream_id='default' "
+                   "AND time >= ?::timestamptz AND time < ?::timestamptz ORDER BY time")
+            bounds=('2021-10-31T00:00:00Z',end)
+            rows=self.db.execute(query,bounds).fetchall()
+            self.assertEqual([(r[0].timestamp(),r[1]) for r in rows],[(1635638400,minutes)])
+            plan=self.db.execute('EXPLAIN (FORMAT JSON) '+query,bounds).fetchone()[0]
+            description=json.dumps(plan)
+            self.assertIn(f'minute_records_{period}_time',description)
+            self.assertIn('Index Cond',description)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM custom_hourly').fetchone(),(744,))
+
     def clean_schema(self):
         from psycopg import sql
         try:

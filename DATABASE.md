@@ -276,6 +276,18 @@ varies with backend and index/layout choices.
 They are ordinary views: new or updated minute data are reflected on query,
 without storing additional measurements or requiring refresh jobs.
 
+PostgreSQL uses expression indexes on the UTC hour/day bucket and stream so
+filters on `time` can select the relevant minute rows before aggregation.
+Existing databases create these indexes on the next collector connection;
+the first connection takes longer and index creation blocks minute writes
+until it completes. The indexes add storage and some ingestion overhead.
+Always supply a time range for dashboard queries: an unbounded query still
+aggregates the full history. Filters select whole buckets by their start time.
+SQLite retains its existing view definitions and indexes. A MySQL implementation
+could store and index UTC bucket columns populated by the collector, avoiding
+database-specific restrictions on timestamp expressions; no MySQL adapter is
+currently provided.
+
 | Column | Meaning |
 | --- | --- |
 | `time` | UTC start of the hour/day; native timestamp in PostgreSQL, epoch seconds in SQLite. |

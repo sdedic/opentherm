@@ -63,6 +63,14 @@ CREATE TABLE IF NOT EXISTS minute_records (
 );
 CREATE INDEX IF NOT EXISTS minute_records_time ON minute_records(minute_utc);
 
+-- Match the view bucket expressions so time filters can seek before aggregation.
+-- Truncate a UTC timestamp without time zone, then restore TIMESTAMPTZ. Unlike
+-- date_trunc(text, timestamptz, text) on PG14, this expression is immutable.
+CREATE INDEX IF NOT EXISTS minute_records_hourly_time
+    ON minute_records((date_trunc('hour', minute_utc AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), stream_id);
+CREATE INDEX IF NOT EXISTS minute_records_daily_time
+    ON minute_records((date_trunc('day', minute_utc AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), stream_id);
+
 -- Gas estimates below use 10.55 kWh/m3, without a boiler-efficiency adjustment.
 -- Stable database-facing views for Grafana. Temperatures are degrees Celsius.
 CREATE OR REPLACE VIEW gf_temperatures AS
@@ -101,7 +109,7 @@ SELECT minute_utc AS time, minute_utc, stream_id,
 FROM minute_records WHERE boiler_output_kw IS NOT NULL;
 
 CREATE OR REPLACE VIEW hourly_stats AS
-SELECT date_trunc('hour', minute_utc, 'UTC') AS time, stream_id,
+SELECT (date_trunc('hour', minute_utc AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS time, stream_id,
        AVG(outside_temperature) AS outside_temperature,
        COUNT(outside_temperature) AS minute_count,
        AVG(CASE WHEN ch_seen = 1 AND dhw_known = 1 AND dhw_seen = 0 THEN boiler_output_kw END) AS heating_pwr,
@@ -124,10 +132,10 @@ FROM (
     FROM minute_records
 ) AS classified_minutes
 WHERE outside_temperature IS NOT NULL OR boiler_output_kw IS NOT NULL
-GROUP BY stream_id, date_trunc('hour', minute_utc, 'UTC');
+GROUP BY stream_id, (date_trunc('hour', minute_utc AT TIME ZONE 'UTC') AT TIME ZONE 'UTC');
 
 CREATE OR REPLACE VIEW daily_stats AS
-SELECT date_trunc('day', minute_utc, 'UTC') AS time, stream_id,
+SELECT (date_trunc('day', minute_utc AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS time, stream_id,
        AVG(outside_temperature) AS outside_temperature,
        COUNT(outside_temperature) AS minute_count,
        AVG(CASE WHEN ch_seen = 1 AND dhw_known = 1 AND dhw_seen = 0 THEN boiler_output_kw END) AS heating_pwr,
@@ -154,7 +162,7 @@ FROM (
     FROM minute_records
 ) AS classified_minutes
 WHERE outside_temperature IS NOT NULL OR boiler_output_kw IS NOT NULL
-GROUP BY stream_id, date_trunc('day', minute_utc, 'UTC');
+GROUP BY stream_id, (date_trunc('day', minute_utc AT TIME ZONE 'UTC') AT TIME ZONE 'UTC');
 
 CREATE OR REPLACE VIEW source_progress AS
 SELECT stream_id,path,observed_size,committed_offset,
