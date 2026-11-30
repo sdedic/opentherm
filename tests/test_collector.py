@@ -281,6 +281,79 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(self.count('minute_records'),1)
         self.assertEqual(self.db.execute('SELECT message_count FROM source_files').fetchone()[0],2)
 
+    def test_last_completed_file_resumes_in_live_ingester_after_restart(self):
+        first = capture(frame(25,20*256))
+        self.write(first)
+        self.collector(complete=True).scan()
+        second = capture(frame(25,40*256),minute=1)
+        third = capture(frame(25,60*256),minute=2)
+        self.write(second+third[:20],append=True)
+        collector = self.collector()
+        self.assertEqual(collector.scan()['failed'],0)
+        self.assertEqual(self.db.execute('SELECT completed,committed_offset,message_count FROM source_files')
+                         .fetchone(),(0,len(first),1))
+        self.write(third[20:],append=True)
+        self.assertEqual(self.collector().scan()['failed'],0)
+        self.assertEqual(self.db.execute('SELECT flow_temperature FROM minute_records ORDER BY minute_utc')
+                         .fetchall(),[(20,),(40,)])
+        self.assertEqual(self.db.execute('SELECT completed,committed_offset,message_count FROM source_files')
+                         .fetchone(),(0,len(first+second),2))
+
+    def test_last_completed_file_resumes_in_same_archive_importer(self):
+        self.write(capture(frame(25,20*256)))
+        collector = self.collector(complete=True)
+        collector.scan()
+        self.write(capture(frame(25,40*256),minute=1),append=True)
+        self.assertEqual(collector.scan()['failed'],0)
+        self.assertEqual(self.db.execute('SELECT flow_temperature FROM minute_records ORDER BY minute_utc')
+                         .fetchall(),[(20,),(40,)])
+        self.assertEqual(self.db.execute('SELECT completed,message_count FROM source_files').fetchone(),(1,2))
+        self.assertEqual(collector.scan()['bytes_read'],0)
+
+    def test_last_known_completed_file_resumes_before_new_rotation(self):
+        self.write(capture(frame(25,20*256)))
+        self.collector(complete=True).scan()
+        self.write(capture(frame(25,40*256),minute=1),append=True)
+        self.write(capture(frame(25,60*256),minute=2),name='kotel.10.log')
+        self.assertEqual(self.collector().scan()['failed'],0)
+        self.assertEqual(self.db.execute('SELECT flow_temperature FROM minute_records ORDER BY minute_utc')
+                         .fetchall(),[(20,),(40,)])
+        self.assertEqual(self.db.execute('SELECT completed,message_count FROM source_files ORDER BY id')
+                         .fetchall(),[(1,2),(0,0)])
+
+    def test_completed_historical_file_growth_is_still_rejected(self):
+        self.write(capture(frame(25,20*256)))
+        self.write(capture(frame(25,40*256),minute=1),name='kotel.10.log')
+        self.collector(complete=True).scan()
+        before = self.db.execute('SELECT * FROM minute_records').fetchall()
+        self.write(capture(frame(25,30*256),second=20),append=True)
+        self.assertEqual(self.collector().scan()['failed'],1)
+        self.assertEqual(self.db.execute('SELECT * FROM minute_records').fetchall(),before)
+        self.assertEqual(self.db.execute('SELECT completed,message_count FROM source_files ORDER BY id')
+                         .fetchall(),[(1,1),(1,1)])
+
+    def test_completed_growth_still_checks_fingerprints(self):
+        path = self.write(capture(frame(25,20*256)))
+        self.collector(complete=True).scan()
+        path.write_text(capture(frame(25,30*256))+capture(frame(25,40*256),minute=1))
+        self.assertEqual(self.collector().scan()['failed'],1)
+        self.assertEqual(self.db.execute('SELECT completed,message_count FROM source_files').fetchone(),(1,1))
+        self.assertEqual(self.db.execute('SELECT flow_temperature FROM minute_records').fetchall(),[(20,)])
+
+    def test_failed_closed_file_resume_rolls_back_reopening(self):
+        self.write(capture(frame(25,20*256)))
+        collector = self.collector(complete=True)
+        collector.scan()
+        before = self.db.execute('SELECT * FROM capture_streams').fetchall()
+        files = self.db.execute('SELECT * FROM source_files').fetchall()
+        self.write(capture(frame(25,40*256),minute=1),append=True)
+        with patch.object(collector,'_flush',side_effect=DatabaseError('resume failed')):
+            self.assertEqual(collector.scan()['failed'],1)
+        self.assertEqual(self.db.execute('SELECT * FROM capture_streams').fetchall(),before)
+        self.assertEqual(self.db.execute('SELECT * FROM source_files').fetchall(),files)
+        self.assertEqual(collector.scan()['failed'],0)
+        self.assertEqual(self.db.execute('SELECT completed,message_count FROM source_files').fetchone(),(1,2))
+
     def test_truncation_fails_and_blocks_later_files(self):
         path=self.write(capture(frame(25,20*256))+capture(frame(25,40*256),minute=1))
         collector=self.collector()
@@ -657,8 +730,63 @@ class IngestionTests(unittest.TestCase):
         rows=json.loads(output.getvalue())
         self.assertEqual([Path(r['path']).name for r in rows],['kotel.2.log','kotel.10.log'])
         self.assertTrue(rows[1]['newest'])
-        self.assertEqual(main(['--database',str(self.database),'import','--input-dir',str(self.input)]),0)
+        self.assertEqual(main(['--database',str(self.database),'import','--input-dir',str(self.input),'--complete-files']),0)
         self.assertEqual(self.db.execute('SELECT flow_temperature FROM minute_records').fetchone()[0],20)
+
+    def test_cli_import_resumes_growing_file_and_partial_line(self):
+        first = capture(frame(25,20*256))
+        second = capture(frame(25,40*256),second=30)
+        next_minute = capture(frame(25,50*256),minute=1)
+        path = self.write(first+second[:20])
+        args = ['--database',str(self.database),'import','--input-dir',str(self.input)]
+        self.assertEqual(main(args),0)
+        self.assertEqual(self.count('minute_records'),0)
+        self.assertEqual(self.db.execute('SELECT completed,committed_offset,rejected_count '
+                                         'FROM source_files').fetchone(),(0,0,0))
+        self.write(second[20:]+next_minute,append=True)
+        self.assertEqual(main(args),0)
+        self.assertEqual(self.db.execute('SELECT flow_temperature FROM minute_records').fetchall(),[(30,)])
+        self.assertEqual(self.db.execute('SELECT completed,committed_offset,message_count,rejected_count '
+                                         'FROM source_files').fetchone(),(0,len(first+second),2,0))
+        # A repeated import and a handoff to the live ingester must be idempotent.
+        before = self.db.execute('SELECT * FROM minute_records').fetchall()
+        self.assertEqual(main(args),0)
+        self.assertEqual(self.collector().scan()['failed'],0)
+        self.assertEqual(self.db.execute('SELECT * FROM minute_records').fetchall(),before)
+        self.assertEqual(main(args+['--complete-files']),0)
+        self.assertEqual(self.db.execute('SELECT flow_temperature FROM minute_records ORDER BY minute_utc')
+                         .fetchall(),[(30,),(50,)])
+        self.assertEqual(self.db.execute('SELECT completed,committed_offset,message_count,rejected_count '
+                                         'FROM source_files').fetchone(),(1,path.stat().st_size,3,0))
+
+    def test_cli_import_finishes_pending_file_after_rotation(self):
+        first = capture(frame(25,20*256))
+        second = capture(frame(25,40*256),second=30)
+        self.write(first)
+        args = ['--database',str(self.database),'import','--input-dir',str(self.input),
+                '--settle-seconds','0']
+        self.assertEqual(main(args),0)
+        self.write(second,append=True)
+        self.write(capture(frame(25,50*256),minute=1),name='kotel.10.log')
+        self.assertEqual(main(args),0)
+        self.assertEqual(self.db.execute('SELECT flow_temperature FROM minute_records').fetchall(),[(30,)])
+        self.assertEqual(self.db.execute('SELECT completed,message_count FROM source_files ORDER BY id')
+                         .fetchall(),[(1,2),(0,0)])
+
+    def test_cli_import_accepts_active_ssh_source(self):
+        self.write(capture(frame(25,20*256)))
+        with patch('opentherm_collector.cli.SSHSource',return_value=self.source):
+            self.assertEqual(main(['--database',str(self.database),'import','--ssh-host','pi.example']),0)
+        self.assertEqual(self.count('minute_records'),0)
+        self.assertEqual(self.db.execute('SELECT completed,committed_offset FROM source_files').fetchone(),(0,0))
+
+    def test_cli_completed_archive_accepts_unterminated_line(self):
+        path = self.write(capture(frame(25,20*256)).rstrip('\n'))
+        self.assertEqual(main(['--database',str(self.database),'import','--input-dir',str(self.input),
+                               '--complete-files']),0)
+        self.assertEqual(self.db.execute('SELECT flow_temperature FROM minute_records').fetchone(),(20,))
+        self.assertEqual(self.db.execute('SELECT completed,committed_offset,message_count '
+                                         'FROM source_files').fetchone(),(1,path.stat().st_size,1))
 
     def test_cli_once_preserves_active_minute(self):
         self.write(capture(frame(25,20*256)))

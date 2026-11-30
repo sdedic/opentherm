@@ -1,7 +1,7 @@
 """Checkpointed, direct-source ingestion of append-only rotating capture files."""
 
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -166,8 +166,6 @@ class Collector:
             raise ChangedFile(f'source truncated: {info.path}')
         if state.identity and info.identity and state.identity != info.identity:
             raise ChangedFile(f'source replaced: {info.path}')
-        if state.completed and info.size != state.observed_size:
-            raise ChangedFile(f'completed source grew: {info.path}')
         if state.prefix_length:
             prefix = self.source.read(info.path, 0, state.prefix_length)
             if hashlib.sha256(prefix).hexdigest() != state.prefix_sha256:
@@ -180,6 +178,22 @@ class Collector:
             anchor = self.source.read(info.path, state.checkpoint-state.anchor_length, state.anchor_length)
             if hashlib.sha256(anchor).hexdigest() != state.anchor_sha256:
                 raise ChangedFile(f'source changed at checkpoint: {info.path}')
+        if state.completed and info.size > state.observed_size:
+            # An archive may arrive in pieces, even after later files were
+            # imported. Verified growth reopens any completed checkpoint.
+            with self._write_transaction():
+                checkpoint = self.db.execute(
+                    'SELECT f.committed_offset,f.completed,s.checkpoint_version '
+                    'FROM source_files AS f JOIN capture_streams AS s ON s.id=f.stream_id '
+                    'WHERE f.id=? AND s.id=?', (state.file_id, self.stream_id)).fetchone()
+                if checkpoint != (state.checkpoint, 1, state.version):
+                    raise CheckpointConflict(f'checkpoint advanced for {info.path}; retrying')
+                self.db.execute('UPDATE source_files SET completed=0 WHERE id=?', (state.file_id,))
+                self.db.execute('UPDATE capture_streams SET checkpoint_version=checkpoint_version+1 WHERE id=?',
+                                (self.stream_id,))
+            state.completed = False
+            state.version += 1
+            LOG.info('%s: file grew; resuming after its completed checkpoint', info.path)
         state.observed_size = info.size
         # Persist identity/size even if no complete minute is ready. No sensor counts.
         self.db.execute('UPDATE source_files SET observed_size=?,mtime_ns=?,prefix_length=?,prefix_sha256=? WHERE id=?',
@@ -222,6 +236,7 @@ class Collector:
         status_samples = []
         minute_status = None
         carry = dict(state.last_values)
+        historical = state.minute and carry.get('minute') and state.minute < carry['minute']
         pipeline = nullcontext() if self._file_transaction else self.db.pipeline()
         with self._write_transaction(), pipeline:
             # Read both guards together: each synchronous fetch costs a network
@@ -235,7 +250,11 @@ class Collector:
             if checkpoint[2] != state.version:
                 raise CheckpointConflict(f'stream {self.stream_id} advanced; retrying')
             if state.minute:
-                if not carry:
+                if historical:
+                    # Use historical rows to seed sensor values, while keeping
+                    # the current stream's timeline guard against double counts.
+                    carry = self._seed_values(replace(state, status_timestamp=None, status_bits=None))
+                elif not carry:
                     carry = self._seed_values(state)
                 self._fill_gap(state, carry)
                 # An inherited value must not block a real reading in a later
@@ -292,6 +311,10 @@ class Collector:
                     state, last_stamp or state.minute, status_samples)
             else:
                 new_status, new_bits, accounted = state.status_timestamp, state.status_bits, state.accounted_until
+            if historical:
+                # A late archive fragment must not replace the live carry with
+                # older readings. Its measurements still update historical rows.
+                carry = dict(state.last_values)
             self.db.execute('UPDATE capture_streams SET status_timestamp_utc=?,status_bits=?,accounted_until_utc=?,'
                             'last_values=?,checkpoint_version=checkpoint_version+1 WHERE id=?',
                             (new_status, new_bits, accounted, json.dumps(carry), self.stream_id))
@@ -438,6 +461,9 @@ class Collector:
                 same_identity = not (cached.identity and info.identity) or cached.identity == info.identity
                 if old_sig == (info.size, info.mtime_ns) and same_identity:
                     continue
+                # A changed completed file may be an older archive fragment.
+                # Reload its context after any later files advanced the stream.
+                self.pending.pop(info.path)
             last_sig, since = self.observed.get(info.path, (None, now))
             sig = (info.size, info.mtime_ns)
             since = since if sig == last_sig else now

@@ -195,16 +195,28 @@ runtime to your preferred interval; cron is not required for this setup.
 ## Local archives
 
 The same incremental engine accepts `--input-dir /path/to/logs` instead of
-`--ssh-host`. For a local archive known to be complete:
+`--ssh-host`. By default, `import` reads available data once and leaves the newest file open:
+
 
 ```sh
 python3 -m opentherm_collector --database var/history.sqlite3 import \
   --input-dir /space/svata/kotel/data/202104-202106 --pattern '*.log'
 ```
 
-`import` treats every file as closed and processes an unterminated final line.
-It is local-only; use `ingest` for SSH sources with an active file. Initial
-processing starts from the first available file, including historical files.
+The Raspberry Pi may still be writing the newest file. `import` preserves its
+unfinished minute and partial final line, then resumes from the durable checkpoint
+on the next import or `ingest` run. Older rotated files are finalized after the
+settling interval. `import` also accepts the same SSH options as `ingest`.
+Initial processing starts from the first available file, including historical files.
+
+For an immutable archive known to be complete, add `--complete-files`. This
+finalizes the newest minute and processes an unterminated final line. Do not use
+this flag on files still being written or copied: completed historical checkpoints assume
+immutable contents. If the last file known by the database grows, the collector
+verifies its identity and prefix/checkpoint fingerprints, then resumes it even
+if an earlier import marked it completed. Growth in an older file after the
+stream has advanced is still an error. Older versions of `import` finalized every file implicitly;
+this default has changed to support active captures safely.
 
 Use `--stream-id` for separate capture checkpoints and minute rows. Without an
 existing value checkpoint, a new stream seeds its last known values from earlier

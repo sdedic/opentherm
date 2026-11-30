@@ -39,7 +39,7 @@ def main(argv=None):
             'discover': 'list naturally ordered files without reading contents or opening a database',
             'ingest': 'tail growing/rotating files and commit completed minute fragments',
             'watch': 'alias for ingest',
-            'import': 'import a local, completed archive and exit (all files treated as closed)',
+            'import': 'import currently available data and exit; newest file stays resumable',
         }[name])
         location = command.add_mutually_exclusive_group(required=True)
         location.add_argument('--input-dir', type=Path, help='local capture directory')
@@ -65,6 +65,10 @@ def main(argv=None):
                                  help='optional legacy limit for state-duration inference; default: no expiry')
         if name in ('ingest', 'watch'):
             command.add_argument('--once', action='store_true', help='read currently available bytes once and exit; latest minute stays pending')
+        if name == 'import':
+            command.add_argument('--complete-files', action='store_true',
+                                 help='finalize every file, including an unterminated final line; '
+                                      'only use for an immutable, completed archive')
     args = parser.parse_args(argv)
     if args.command == 'clear-db' and not args.yes:
         parser.error('clear-db deletes all measurements and checkpoints; stop collectors and add --yes to confirm')
@@ -81,8 +85,6 @@ def main(argv=None):
             db = connect(args.database)
             logging.info('Initialized database schema v2 (%s)', db.backend)
             return 0
-        if args.command == 'import' and args.ssh_host:
-            parser.error('import treats every file as closed; use ingest for an SSH source with an active file')
         if args.ssh_host:
             source = SSHSource(args.ssh_host, args.remote_dir, args.pattern or 'kotel.*.log',
                                args.ssh_user, args.ssh_port, args.ssh_key,
@@ -101,8 +103,9 @@ def main(argv=None):
         if args.poll_seconds <= 0 or (args.max_status_gap is not None and args.max_status_gap <= 0):
             parser.error('--poll-seconds and --max-status-gap must be greater than zero')
         db = connect(args.database)
+        complete_files = args.command == 'import' and args.complete_files
         collector = Collector(db, source, args.stream_id, args.settle_seconds,
-                              complete_files=args.command == 'import', max_status_gap=args.max_status_gap)
+                              complete_files=complete_files, max_status_gap=args.max_status_gap)
         once = args.command == 'import' or args.once
         logging.info('Starting %s for %s (stream=%s)', args.command, source.uri, args.stream_id)
         last_report = float('-inf')
@@ -112,7 +115,7 @@ def main(argv=None):
                     replacement = connect(args.database)
                     try:
                         resumed = Collector(replacement, source, args.stream_id, args.settle_seconds,
-                                            complete_files=args.command == 'import',
+                                            complete_files=complete_files,
                                             max_status_gap=args.max_status_gap)
                     except BaseException:
                         replacement.close()
