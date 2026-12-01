@@ -321,16 +321,53 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT completed,message_count FROM source_files ORDER BY id')
                          .fetchall(),[(1,2),(0,0)])
 
-    def test_completed_historical_file_growth_is_still_rejected(self):
+    def test_completed_historical_file_growth_resumes_without_rewinding_stream(self):
+        self.write(capture(frame(25,20*256))+capture(frame(0,0x030A)))
+        self.write(capture(frame(25,40*256),minute=1)+capture(frame(0,0x0300),minute=1),
+                   name='kotel.10.log')
+        self.collector(complete=True).scan()
+        context = self.db.execute('SELECT status_timestamp_utc,status_bits,accounted_until_utc,last_values '
+                                  'FROM capture_streams').fetchone()
+        later = self.db.execute("SELECT * FROM minute_records WHERE minute_utc='2021-03-31T20:01:00Z'").fetchone()
+        self.write(capture(frame(25,30*256),second=20)+capture(frame(28,35*256),second=25)
+                   +capture(frame(0,0x0300),second=30),append=True)
+        collector = self.collector()
+        self.assertEqual(collector.scan()['failed'],0)
+        self.assertEqual(self.db.execute('SELECT flow_temperature,return_temperature FROM minute_records '
+                                         'ORDER BY minute_utc').fetchall(),[(20,35),(40,None)])
+        self.assertEqual(self.db.execute('SELECT completed,message_count FROM source_files ORDER BY id')
+                         .fetchall(),[(1,5),(1,2)])
+        self.assertEqual(self.db.execute('SELECT status_timestamp_utc,status_bits,accounted_until_utc,last_values '
+                                         'FROM capture_streams').fetchone(),context)
+        self.assertEqual(self.db.execute("SELECT * FROM minute_records WHERE minute_utc='2021-03-31T20:01:00Z'")
+                         .fetchone(),later)
+        before = self.db.execute('SELECT * FROM minute_records').fetchall()
+        self.assertEqual(collector.scan()['failed'],0)
+        self.assertEqual(self.collector().scan()['failed'],0)
+        self.assertEqual(self.db.execute('SELECT * FROM minute_records').fetchall(),before)
+        self.write(capture(frame(24,21*256),minute=2),name='kotel.11.log')
+        self.assertEqual(self.collector(complete=True).scan()['failed'],0)
+        self.assertEqual(self.db.execute("SELECT flow_temperature,return_temperature,status FROM minute_records "
+                                         "WHERE minute_utc='2021-03-31T20:02:00Z'").fetchone(),(40,None,0x0300))
+
+    def test_several_completed_archive_files_can_arrive_in_pieces(self):
         self.write(capture(frame(25,20*256)))
         self.write(capture(frame(25,40*256),minute=1),name='kotel.10.log')
-        self.collector(complete=True).scan()
-        before = self.db.execute('SELECT * FROM minute_records').fetchall()
-        self.write(capture(frame(25,30*256),second=20),append=True)
-        self.assertEqual(self.collector().scan()['failed'],1)
-        self.assertEqual(self.db.execute('SELECT * FROM minute_records').fetchall(),before)
+        self.write(capture(frame(25,60*256),minute=3),name='kotel.11.log')
+        collector = self.collector(complete=True)
+        collector.scan()
+        self.write(capture(frame(28,35*256),second=20),append=True)
+        self.write(capture(frame(18,2*256),minute=2),name='kotel.10.log',append=True)
+        self.assertEqual(collector.scan()['failed'],0)
         self.assertEqual(self.db.execute('SELECT completed,message_count FROM source_files ORDER BY id')
-                         .fetchall(),[(1,1),(1,1)])
+                         .fetchall(),[(1,2),(1,2),(1,1)])
+        self.assertEqual(self.db.execute("SELECT return_temperature FROM minute_records "
+                                         "WHERE minute_utc='2021-03-31T20:00:00Z'").fetchone(),(35,))
+        self.assertEqual(self.db.execute("SELECT water_pressure FROM minute_records "
+                                         "WHERE minute_utc='2021-03-31T20:02:00Z'").fetchone(),(2,))
+        self.assertEqual(collector.scan()['failed'],0)
+        self.assertEqual(self.db.execute('SELECT message_count FROM source_files ORDER BY id').fetchall(),
+                         [(2,),(2,),(1,)])
 
     def test_completed_growth_still_checks_fingerprints(self):
         path = self.write(capture(frame(25,20*256)))
@@ -803,19 +840,20 @@ class IngestionTests(unittest.TestCase):
 
     def test_grafana_views(self):
         self.write(capture(frame(25,20*256))+capture(frame(27,0xFAC0))+capture(frame(17,50*256))
-                   +capture(frame(18,0x0180))+capture(frame(18,0x0200)))
+                   +capture(frame(18,0x0180))+capture(frame(18,0x0200))+capture(frame(0,0x030A))
+                   +capture(frame(25,20*256),minute=1))
         self.collector(complete=True).scan()
         rows=self.db.execute('SELECT metric,value FROM gf_temperatures ORDER BY metric').fetchall()
-        self.assertEqual(rows,[('Boiler flow',20),('Outside',-5.25)])
+        self.assertEqual(rows,[('Boiler flow',20),('Boiler flow',20),('Outside',-5.25),('Outside',-5.25)])
         self.assertEqual(self.db.execute('SELECT modulation FROM gf_boiler_states').fetchone()[0],50)
         self.assertEqual(self.db.execute('SELECT metric,value,unit FROM gf_modulation').fetchone(),
                          ('Relative modulation',50,'%'))
         self.assertEqual(self.db.execute('SELECT water_pressure,boiler_output_kw FROM minute_records').fetchone(),
-                         (1.75,8.75))
+                         (1.75,10.45))
         self.assertEqual(self.db.execute('SELECT metric,value,unit FROM gf_pressure').fetchone(),
                          ('CH water pressure',1.75,'bar'))
         self.assertEqual(self.db.execute('SELECT metric,value,unit FROM gf_boiler_output').fetchone(),
-                         ('Estimated boiler output',8.75,'kW'))
+                         ('Estimated boiler output',10.45,'kW'))
 
     def test_legacy_view_names_migrate_without_changing_data_or_checkpoints(self):
         self.check_view_names_migrate('grafana_')
@@ -932,19 +970,20 @@ class IngestionTests(unittest.TestCase):
         entries=[
             # Heating, DHW, mixed, historical no-DHW, unknown status, unknown
             # power, and DHW duration inconsistent with a clear OR bit.
-            ('default','2021-04-01T00:00:00Z',0,0x0302,60,0,20),
+            ('default','2021-04-01T00:00:00Z',0,0x030A,60,0,20),
             ('default','2021-04-01T00:01:00Z',100,0x030C,60,60,24),
             ('default','2021-04-01T00:02:00Z',50,0x030E,60,30,None),
             ('default','2021-04-01T00:03:00Z',100,None,60,0,None),
             ('default','2021-04-01T00:04:00Z',0,None,0,None,None),
-            ('default','2021-04-01T00:05:00Z',None,0x0302,60,0,None),
-            ('default','2021-04-01T00:06:00Z',0,0x0302,60,5,None),
+            ('default','2021-04-01T00:05:00Z',None,0x030A,60,0,None),
+            ('default','2021-04-01T00:06:00Z',0,0x030A,60,5,None),
             ('default','2021-04-01T01:00:00Z',0,0x0300,60,0,10),
             ('default','2021-04-02T00:00:00Z',50,0x030C,60,60,None),
-            ('other','2021-04-01T00:00:00Z',100,0x0302,60,0,100)]
+            ('other','2021-04-01T00:00:00Z',100,0x030A,60,0,100)]
         for row in entries:
             self.db.execute('INSERT INTO minute_records(stream_id,minute_utc,modulation,status,'
-                            'status_known_seconds,dhw_active_seconds,outside_temperature) VALUES (?,?,?,?,?,?,?)',row)
+                            'status_known_seconds,dhw_active_seconds,outside_temperature,flame_on_seconds) '
+                            'VALUES (?,?,?,?,?,?,?,?)', (*row, 60 if row[4] == 60 and row[3] != 0x0300 else None))
         self.db.execute("UPDATE minute_records SET ch_active_seconds=60 WHERE stream_id='default' "
                         "AND minute_utc='2021-04-01T00:03:00Z'")
         self.db.commit()
@@ -954,68 +993,74 @@ class IngestionTests(unittest.TestCase):
                  'heating_consumption,power_minute_count,heating_minute_count')
         hourly=self.db.execute(f'SELECT {columns} FROM hourly_stats '
                                "WHERE stream_id='default' ORDER BY time").fetchall()
-        self.assertEqual(hourly[0][:3],(22,2,8.75))
-        self.assertAlmostEqual(hourly[0][3],43.75/60)
-        self.assertAlmostEqual(hourly[0][4],17.5/60)
+        self.assertEqual(hourly[0][:2],(22,2))
+        self.assertAlmostEqual(hourly[0][2],10.45)
+        self.assertAlmostEqual(hourly[0][3],52.25/60)
+        self.assertAlmostEqual(hourly[0][4],20.9/60)
         self.assertEqual(hourly[0][5:],(5,2))
         self.assertEqual(hourly[1][:3],(10,1,None))
         self.assertEqual(hourly[2][:3],(None,0,None))
-        self.assertAlmostEqual(hourly[2][3],8.75/60)
+        self.assertAlmostEqual(hourly[2][3],10.45/60)
         self.assertEqual(hourly[2][4:],(0,1,0))
         daily=self.db.execute(f'SELECT {columns} FROM daily_stats '
                               "WHERE stream_id='default' ORDER BY time").fetchall()
-        self.assertEqual(daily[0][:3],(18,3,8.75))
-        self.assertAlmostEqual(daily[0][3],43.75/60)
-        self.assertAlmostEqual(daily[0][4],17.5/60)
+        self.assertEqual(daily[0][:2],(18,3))
+        self.assertAlmostEqual(daily[0][2],10.45)
+        self.assertAlmostEqual(daily[0][3],52.25/60)
+        self.assertAlmostEqual(daily[0][4],20.9/60)
         self.assertEqual(daily[0][5:],(5,2))
         self.assertEqual(self.db.execute("SELECT heating_pwr,heating_consumption FROM daily_stats "
-                                        "WHERE stream_id='other'").fetchone(),(17,17/60))
+                                        "WHERE stream_id='other'").fetchone(),(18.3,18.3/60))
         # Appended minutes affect both views immediately, without a refresh.
-        self.db.execute('INSERT INTO minute_records(stream_id,minute_utc,modulation,status) VALUES (?,?,?,?)',
-                        ('default','2021-04-01T01:01:00Z',100,0x0302))
+        self.db.execute('INSERT INTO minute_records(stream_id,minute_utc,modulation,status,status_known_seconds,flame_on_seconds) '
+                        'VALUES (?,?,?,?,60,?)',
+                        ('default','2021-04-01T01:01:00Z',100,0x030A,60))
         self.db.commit()
         self.assertAlmostEqual(self.db.execute("SELECT boiler_consumption FROM daily_stats WHERE "
-                                              "stream_id='default' ORDER BY time").fetchone()[0],60.75/60)
+                                              "stream_id='default' ORDER BY time").fetchone()[0],70.55/60)
 
     def test_stats_exclude_idle_and_flame_only_minutes_from_all_energy(self):
         self.db.execute('INSERT INTO capture_streams(id,source_uri) VALUES (?,?)',('default',self.source.uri))
         # Idle high modulation and flame-only must not dilute heating mean
         # or add any energy; CH/DHW activity, not enable flags, determines use.
-        for minute,modulation,status in [(0,100,0x0300),(1,0,0x0302),
+        for minute,modulation,status in [(0,100,0x0300),(1,0,0x030A),
                                          (2,100,0x030C),(3,50,0x030E),(4,100,0x0308)]:
-            self.db.execute('INSERT INTO minute_records(stream_id,minute_utc,modulation,status) VALUES (?,?,?,?)',
-                            ('default',f'2021-04-01T00:{minute:02}:00Z',modulation,status))
+            self.db.execute('INSERT INTO minute_records(stream_id,minute_utc,modulation,status,status_known_seconds,flame_on_seconds) '
+                        'VALUES (?,?,?,?,60,?)',
+                            ('default',f'2021-04-01T00:{minute:02}:00Z',modulation,status,60 if status & 8 else 0))
         # An entirely idle hour returns zero energy and no average power.
-        self.db.execute('INSERT INTO minute_records(stream_id,minute_utc,modulation,status) VALUES (?,?,?,?)',
-                        ('default','2021-04-01T01:00:00Z',100,0x0300))
+        self.db.execute('INSERT INTO minute_records(stream_id,minute_utc,modulation,status,status_known_seconds,flame_on_seconds) '
+                        'VALUES (?,?,?,?,60,?)',
+                        ('default','2021-04-01T01:00:00Z',100,0x0300,0))
         self.db.commit()
         for view in ('hourly_stats','daily_stats'):
             row=self.db.execute('SELECT heating_pwr,boiler_consumption,heating_consumption,'
                                 f'power_minute_count,heating_minute_count FROM {view} ORDER BY time').fetchone()
-            self.assertEqual(row[0],0.5)
-            self.assertAlmostEqual(row[1],(0.5+17+8.75)/60)
-            self.assertAlmostEqual(row[2],0.5/60)
+            self.assertEqual(row[0],2.6)
+            self.assertAlmostEqual(row[1],(2.6+18.3+10.45)/60)
+            self.assertAlmostEqual(row[2],2.6/60)
             self.assertEqual(row[3:],(3,1))
         self.assertEqual(self.db.execute('SELECT heating_pwr,boiler_consumption,heating_consumption,'
                                         'power_minute_count,heating_minute_count FROM hourly_stats '
                                         'ORDER BY time DESC LIMIT 1').fetchone(),(None,0,0,0,0))
-        # The minute-level power model is unchanged; filtering belongs to stats.
+        # Fully observed idle minutes have zero output, even with stale modulation.
         self.assertEqual(self.db.execute("SELECT boiler_output_kw FROM minute_records WHERE "
-                                        "minute_utc='2021-04-01T01:00:00Z'").fetchone(),(17,))
+                                        "minute_utc='2021-04-01T01:00:00Z'").fetchone(),(0,))
 
     def test_stats_unknown_power_and_unknown_activity_remain_unknown(self):
         self.db.execute('INSERT INTO capture_streams(id,source_uri) VALUES (?,?)',('default',self.source.uri))
         # Known CH on but no modulation: do not fabricate zero power/energy.
         self.db.execute('INSERT INTO minute_records(stream_id,minute_utc,status,outside_temperature) VALUES (?,?,?,?)',
-                        ('default','2021-04-01T00:00:00Z',0x0302,10))
+                        ('default','2021-04-01T00:00:00Z',0x030A,10))
         # Partial duration proves CH activity, but cannot prove DHW was off.
         self.db.execute('INSERT INTO minute_records(stream_id,minute_utc,modulation,status_known_seconds,'
                         'ch_active_seconds) VALUES (?,?,?,?,?)',
                         ('default','2021-04-01T01:00:00Z',0,10,10))
+        self.db.execute("UPDATE minute_records SET outside_temperature=10")
         self.db.commit()
         rows=self.db.execute('SELECT heating_pwr,boiler_consumption,heating_consumption,'
                              'power_minute_count,heating_minute_count FROM hourly_stats ORDER BY time').fetchall()
-        self.assertEqual(rows,[(None,None,None,0,0),(None,0.5/60,None,1,0)])
+        self.assertEqual(rows,[(None,None,None,0,0),(None,None,None,0,0)])
 
     def test_stats_unknown_power_or_dhw_is_not_treated_as_zero(self):
         self.db.execute('INSERT INTO capture_streams(id,source_uri) VALUES (?,?)',('default',self.source.uri))
@@ -1023,6 +1068,7 @@ class IngestionTests(unittest.TestCase):
                         ('default','2021-04-01T00:00:00Z',0))
         self.db.execute('INSERT INTO minute_records(stream_id,minute_utc,modulation) VALUES (?,?,?)',
                         ('default','2021-04-01T01:00:00Z',0))
+        self.db.execute("UPDATE minute_records SET outside_temperature=10")
         self.db.commit()
         self.assertEqual(self.db.execute('SELECT heating_pwr,boiler_consumption,heating_consumption,'
                                          'power_minute_count,heating_minute_count FROM hourly_stats ORDER BY time').fetchall(),
@@ -1033,21 +1079,22 @@ class IngestionTests(unittest.TestCase):
         # One day per case: CH, DHW, mixed, idle, unknown state, unknown
         # power, partial DHW coverage, legacy durations, unknown DHW state.
         cases = [
-            (50, 0x0302, 0, None, None, 8.75/60, 0),
-            (100, 0x0304, 0, None, None, 0, 17/60),
-            (50, 0x0306, 0, None, None, 0, 8.75/60),
+            (50, 0x030A, 0, None, None, 10.45/60, 0),
+            (100, 0x030C, 0, None, None, 0, 18.3/60),
+            (50, 0x030E, 0, None, None, 0, 10.45/60),
             (100, 0x0300, 0, None, None, 0, 0),
             (50, None, 0, None, None, None, None),
-            (None, 0x0304, 0, None, None, 0, None),
-            (0, None, 5, None, 5, 0, 0.5/60),
-            (100, None, 60, 60, 0, 17/60, 0),
+            (None, 0x030C, 0, None, None, 0, None),
+            (0, None, 5, None, 5, 0, None),
+            (100, None, 60, 60, 0, 18.3/60, 0),
             (50, None, 5, 5, None, None, None),
         ]
         for day, (power, status, known, ch, dhw, _, _) in enumerate(cases, 1):
             self.db.execute('INSERT INTO minute_records(stream_id,minute_utc,modulation,status,'
-                            'status_known_seconds,ch_active_seconds,dhw_active_seconds,outside_temperature) '
-                            'VALUES (?,?,?,?,?,?,?,?)',
-                            ('default',f'2021-04-{day:02}T00:00:00Z',power,status,known,ch,dhw,10))
+                            'status_known_seconds,ch_active_seconds,dhw_active_seconds,outside_temperature,flame_on_seconds) '
+                            'VALUES (?,?,?,?,?,?,?,?,?)',
+                            ('default',f'2021-04-{day:02}T00:00:00Z',power,status,60 if status is not None else known,ch,dhw,10,
+                             (60 if status & 8 else 0) if status is not None else (known or None)))
         self.db.commit()
         # Reconnection upgrades existing views and must retain the same values.
         for _ in range(2):
@@ -1071,7 +1118,8 @@ class IngestionTests(unittest.TestCase):
             self.db=connect(self.database)
 
     def test_existing_stats_views_get_gas_and_dhw_columns_on_connect(self):
-        self.write(capture(frame(17,100*256))+capture(frame(0,0x0304)))
+        self.write(capture(frame(17,100*256))+capture(frame(0,0x030C))
+                   +capture(frame(25,20*256),minute=1))
         self.collector(complete=True).scan()
         rows=self.db.execute('SELECT * FROM minute_records').fetchall()
         checkpoints=self.db.execute('SELECT * FROM source_files').fetchall()
@@ -1089,17 +1137,58 @@ class IngestionTests(unittest.TestCase):
         self.db=connect(self.database)
         self.assertEqual(self.db.execute('SELECT * FROM minute_records').fetchall(),rows)
         self.assertEqual(self.db.execute('SELECT * FROM source_files').fetchall(),checkpoints)
-        self.assertAlmostEqual(self.db.execute('SELECT boiler_consumption FROM custom_daily_energy').fetchone()[0],17/60)
+        self.assertAlmostEqual(self.db.execute('SELECT boiler_consumption FROM custom_daily_energy').fetchone()[0],18.3/60)
         self.assertEqual(self.db.execute('SELECT heating_consumption_gas FROM hourly_stats').fetchone(),(0,))
         energy,gas=self.db.execute('SELECT dhw_consumption,dhw_consumption_gas FROM daily_stats').fetchone()
-        self.assertAlmostEqual(energy,17/60)
-        self.assertAlmostEqual(gas,17/60/10.55)
+        self.assertAlmostEqual(energy,18.3/60)
+        self.assertAlmostEqual(gas,18.3/60/10.55)
 
     def test_pressure_and_power_follow_first_file_and_missing_policy(self):
-        self.write(capture(frame(17,0))+capture(frame(18,0)))
-        self.write(capture(frame(17,100*256))+capture(frame(18,2*256)),name='kotel.10.log')
+        self.write(capture(frame(17,0))+capture(frame(18,0))+capture(frame(0,0x030A)))
+        self.write(capture(frame(17,100*256))+capture(frame(18,2*256))
+                   +capture(frame(25,20*256),minute=1),name='kotel.10.log')
         self.collector(complete=True).scan()
-        self.assertEqual(self.db.execute('SELECT water_pressure,modulation,boiler_output_kw FROM minute_records').fetchone(),(0,0,0.5))
+        self.assertEqual(self.db.execute('SELECT water_pressure,modulation,boiler_output_kw FROM minute_records').fetchone(),(0,0,2.6))
+
+    def test_power_estimate_flame_coverage_and_modulation(self):
+        self.db.execute('INSERT INTO capture_streams(id,source_uri) VALUES (?,?)',
+                        ('default',self.source.uri))
+        cases = [
+            (0, 60, 60, 2.6), (50, 60, 60, 10.45), (100, 60, 60, 18.3),
+            (0, 60, 30, 1.3), (100, 60, 30, 9.15),
+            (100, 60, 0, 0), (None, 60, 0, 0),
+            (None, 60, 30, None), (0, 30, 30, None),
+            (100, 30, 0, None), (100, 0, None, None), (100, 60, None, None),
+        ]
+        for minute, (modulation, known, flame, expected) in enumerate(cases):
+            with self.subTest(modulation=modulation, known=known, flame=flame):
+                stamp=f'2021-04-01T00:{minute:02}:00Z'
+                # An ORed flame bit is not sufficient to supply duration.
+                self.db.execute('INSERT INTO minute_records(stream_id,minute_utc,modulation,'
+                                'status_known_seconds,flame_on_seconds,status) VALUES (?,?,?,?,?,?)',
+                                ('default',stamp,modulation,known,flame,0x030A))
+                actual=self.db.execute('SELECT boiler_output_kw FROM minute_records WHERE minute_utc=?',
+                                       (stamp,)).fetchone()[0]
+                if expected is None:
+                    self.assertIsNone(actual)
+                else:
+                    self.assertAlmostEqual(actual,expected)
+
+    def test_power_estimate_extends_flame_duration_after_restart(self):
+        self.write(capture(frame(17,0))+capture(frame(0,0x030A))
+                   +capture(frame(0,0x0300),second=30))
+        self.collector(complete=True).scan()
+        self.assertEqual(self.db.execute('SELECT status_known_seconds,flame_on_seconds,boiler_output_kw '
+                                         'FROM minute_records').fetchone(),(30,30,None))
+        self.db.close()
+        self.db=connect(self.database)
+        self.write(capture(frame(25,20*256),minute=1),name='kotel.10.log')
+        self.collector(complete=True).scan()
+        self.assertEqual(self.db.execute('SELECT status_known_seconds,flame_on_seconds,boiler_output_kw '
+                                         'FROM minute_records ORDER BY minute_utc').fetchone(),(60,30,1.3))
+        before=self.db.execute('SELECT * FROM minute_records').fetchall()
+        self.collector(complete=True).scan()
+        self.assertEqual(self.db.execute('SELECT * FROM minute_records').fetchall(),before)
 
     def test_missing_modulation_has_unknown_output(self):
         self.write(capture(frame(25,20*256)))
@@ -1107,6 +1196,12 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT water_pressure,boiler_output_kw FROM minute_records').fetchone(),(None,None))
 
     def test_output_model_migration_recomputes_history_without_reimport(self):
+        self.check_output_model_migration('modulation * 17.0 / 100.0', [0, 8.5, 17])
+
+    def test_baseline_output_model_migration_recomputes_history_without_reimport(self):
+        self.check_output_model_migration('0.5 + modulation * 16.5 / 100.0', [0.5, 8.75, 17])
+
+    def check_output_model_migration(self, previous, old_outputs):
         # Install the previous generated expression, then ingest with real
         # checkpoints before upgrading through the public connection path.
         for view in ('gf_temperatures','gf_boiler_states','gf_modulation',
@@ -1116,12 +1211,13 @@ class IngestionTests(unittest.TestCase):
         self.db.commit()
         schema='schema_postgres.sql' if self.db.backend=='postgres' else 'schema-sqlite.sql'
         sql=(Path(__file__).parents[1]/'opentherm_collector'/schema).read_text()
-        self.db.executescript(sql.replace('0.5 + modulation * 16.5 / 100.0','modulation * 17.0 / 100.0'))
-        self.write(capture(frame(17,0))+capture(frame(17,50*256),minute=1)
-                   +capture(frame(17,100*256),minute=2))
+        self.db.executescript(re.sub(r'GENERATED ALWAYS AS \(.*?\) STORED',
+                                     f'GENERATED ALWAYS AS ({previous}) STORED', sql))
+        self.write(capture(frame(0,0x030A))+capture(frame(17,0))
+                   +capture(frame(17,50*256),minute=1)+capture(frame(17,100*256),minute=2)
+                   +capture(frame(25,20*256),minute=3))
         self.collector(complete=True).scan()
-        self.db.execute('INSERT INTO minute_records(stream_id,minute_utc) VALUES (?,?)',
-                        ('default','2021-03-31T20:03:00Z'))
+        self.db.execute("UPDATE minute_records SET modulation=NULL WHERE minute_utc='2021-03-31T20:03:00Z'")
         self.db.execute('CREATE INDEX custom_modulation_index ON minute_records(modulation)')
         if self.db.backend=='sqlite':
             self.db.execute('CREATE VIEW custom_output AS SELECT boiler_output_kw FROM minute_records')
@@ -1131,11 +1227,11 @@ class IngestionTests(unittest.TestCase):
         checkpoints=self.db.execute('SELECT * FROM capture_streams').fetchall()
         files=self.db.execute('SELECT * FROM source_files').fetchall()
         self.assertEqual(self.db.execute('SELECT boiler_output_kw FROM minute_records '
-                                        'ORDER BY minute_utc').fetchall(),[(0,),(8.5,),(17,),(None,)])
+                                        'ORDER BY minute_utc').fetchall(),[(value,) for value in old_outputs]+[(None,)])
         self.db.close()
         self.db=connect(self.database)
         self.assertEqual(self.db.execute('SELECT boiler_output_kw FROM minute_records '
-                                        'ORDER BY minute_utc').fetchall(),[(0.5,),(8.75,),(17,),(None,)])
+                                        'ORDER BY minute_utc').fetchall(),[(2.6,),(10.45,),(18.3,),(None,)])
         if self.db.backend=='postgres':
             self.assertIsNotNone(self.db.execute(
                 "SELECT 1 FROM information_schema.table_privileges WHERE table_schema=current_schema() "
@@ -1143,21 +1239,22 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT * FROM capture_streams').fetchall(),checkpoints)
         self.assertEqual(self.db.execute('SELECT * FROM source_files').fetchall(),files)
         self.assertEqual(self.db.execute('SELECT value FROM gf_boiler_output ORDER BY minute_utc').fetchall(),
-                         [(0.5,),(8.75,),(17,)])
+                         [(2.6,),(10.45,),(18.3,)])
         if self.db.backend=='sqlite':
             self.assertEqual(self.db.execute('SELECT boiler_output_kw FROM custom_output '
-                                            'ORDER BY boiler_output_kw').fetchall(),[(None,),(0.5,),(8.75,),(17,)])
+                                            'ORDER BY boiler_output_kw').fetchall(),[(None,),(2.6,),(10.45,),(18.3,)])
             self.assertIsNotNone(self.db.execute("SELECT name FROM sqlite_master WHERE name='custom_modulation_index'").fetchone())
         self.db.close()
         self.db=connect(self.database)
         self.assertEqual(self.db.execute('SELECT * FROM source_files').fetchall(),files)
         self.assertEqual(self.db.execute('SELECT boiler_output_kw FROM minute_records '
-                                        'ORDER BY minute_utc').fetchall(),[(0.5,),(8.75,),(17,),(None,)])
+                                        'ORDER BY minute_utc').fetchall(),[(2.6,),(10.45,),(18.3,),(None,)])
 
     def test_full_modulation_means_nominal_output(self):
-        self.write(capture(frame(17,100*256)))
+        self.write(capture(frame(17,100*256))+capture(frame(0,0x030A))
+                   +capture(frame(25,20*256),minute=1))
         self.collector(complete=True).scan()
-        self.assertEqual(self.db.execute('SELECT boiler_output_kw FROM minute_records').fetchone()[0],17)
+        self.assertEqual(self.db.execute('SELECT boiler_output_kw FROM minute_records').fetchone()[0],18.3)
 
 
 @unittest.skipUnless(os.environ.get('OPENTHERM_TEST_POSTGRES'),'set OPENTHERM_TEST_POSTGRES for real PostgreSQL integration tests')

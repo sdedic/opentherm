@@ -211,11 +211,12 @@ Initial processing starts from the first available file, including historical fi
 
 For an immutable archive known to be complete, add `--complete-files`. This
 finalizes the newest minute and processes an unterminated final line. Do not use
-this flag on files still being written or copied: completed historical checkpoints assume
-immutable contents. If the last file known by the database grows, the collector
-verifies its identity and prefix/checkpoint fingerprints, then resumes it even
-if an earlier import marked it completed. Growth in an older file after the
-stream has advanced is still an error. Older versions of `import` finalized every file implicitly;
+this flag on files still being written or copied. If any previously imported file
+grows, the collector verifies its identity and prefix/checkpoint fingerprints,
+then resumes at its committed offset even if it was marked completed. This also
+supports older archive files arriving in pieces after later files were imported.
+Late fragments preserve existing measured minute values and the current stream's
+carry and accounted timeline; they can fill missing historical sensor values. Older versions of `import` finalized every file implicitly;
 this default has changed to support active captures safely.
 
 Use `--stream-id` for separate capture checkpoints and minute rows. Without an
@@ -256,11 +257,15 @@ Use the PostgreSQL data source, Code mode, Time series format:
 * [Operating durations/coverage](grafana/postgres-boiler-states.sql), seconds per minute.
 * [Modulation](grafana/postgres-modulation.sql), percent.
 * [Water pressure](grafana/postgres-pressure.sql), bar.
-* [Estimated boiler output](grafana/postgres-boiler-output.sql), kW, calculated
-  as `0.5 + 16.5 * modulation / 100`: 0% means 0.5 kW and 100% means 17 kW.
-  This is a chosen baseline estimate, applied independently of the flame bit;
-  unknown modulation remains NULL. Existing databases recalculate this stored
-  estimate automatically on the next collector connection.
+* [Estimated boiler output](grafana/postgres-boiler-output.sql), minute-average kW,
+  estimated as `(2.6 + 15.7 * modulation / 100) * flame_on_seconds / 60`.
+  This uses the natural-gas Geminox THRi 2–17's 2.6–18.3 kW firing range at
+  50/30 °C. Full flame-status coverage is required; flame off throughout gives
+  zero, incomplete coverage or missing firing modulation gives NULL.
+  The stored modulation is an arithmetic minute mean, so weighting it by flame
+  duration approximates their overlap. Existing databases recalculate historical
+  estimates automatically on the next collector connection. See
+  [power-estimate details](DATABASE.md) for limitations.
 
 `hourly_stats` and `daily_stats` exclude inactive minutes from power/energy:
 `heating_pwr` and `heating_consumption` require active CH with DHW off;

@@ -183,13 +183,17 @@ def _upgrade_output_estimate(db):
     SQLite cannot add a STORED generated column to an existing populated table.
     Both migrations run inside the caller's transaction.
     """
-    expression = '0.5 + modulation * 16.5 / 100.0'
+    expression = (
+        'CASE WHEN status_known_seconds = 60 AND flame_on_seconds = 0 THEN 0.0 '
+        'WHEN status_known_seconds = 60 THEN '
+        '(2.6 + modulation * 15.7 / 100.0) * flame_on_seconds / 60.0 ELSE NULL END')
     if db.backend == 'postgres':
         previous = db.execute(
             "SELECT generation_expression FROM information_schema.columns "
             "WHERE table_schema=current_schema() AND table_name='minute_records' "
             "AND column_name='boiler_output_kw'").fetchone()[0]
-        if previous and '0.5' in previous and '16.5' in previous:
+        if previous and all(token in previous for token in
+                            ('2.6', '15.7', 'flame_on_seconds', 'status_known_seconds')):
             return
         views = db.execute(
             "SELECT viewname,definition FROM pg_views WHERE schemaname=current_schema() "
@@ -216,7 +220,11 @@ def _upgrade_output_estimate(db):
     original = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='minute_records'").fetchone()[0]
     if re.sub(r'\s+', '', expression) in re.sub(r'\s+', '', original):
         return
-    updated, count = re.subn(r'modulation\s*\*\s*17(?:\.0)?\s*/\s*100(?:\.0)?', expression, original)
+    updated, count = re.subn(
+        r'(boiler_output_kw\s+DOUBLE PRECISION\s+GENERATED ALWAYS AS\s*\()'
+        r'(?:0\.5\s*\+\s*modulation\s*\*\s*16\.5|modulation\s*\*\s*17(?:\.0)?)'
+        r'\s*/\s*100(?:\.0)?(\)\s*STORED)',
+        lambda match: match[1] + expression + match[2], original, flags=re.I)
     if count != 1:
         raise ValueError('unrecognized boiler_output_kw expression; database was not modified')
     create, count = re.subn(r'(?i)CREATE TABLE (?:IF NOT EXISTS )?["`\[]?minute_records["`\]]?',

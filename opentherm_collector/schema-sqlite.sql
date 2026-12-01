@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS minute_records (
     modulation DOUBLE PRECISION,
     status INTEGER CHECK (status BETWEEN 0 AND 65535),
     boiler_output_kw DOUBLE PRECISION
-        GENERATED ALWAYS AS (0.5 + modulation * 16.5 / 100.0) STORED,
+        GENERATED ALWAYS AS (CASE WHEN status_known_seconds = 60 AND flame_on_seconds = 0 THEN 0.0 WHEN status_known_seconds = 60 THEN (2.6 + modulation * 15.7 / 100.0) * flame_on_seconds / 60.0 ELSE NULL END) STORED,
     status_known_seconds DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (status_known_seconds BETWEEN 0 AND 60),
     ch_active_seconds DOUBLE PRECISION CHECK (ch_active_seconds BETWEEN 0 AND status_known_seconds),
     dhw_active_seconds DOUBLE PRECISION CHECK (dhw_active_seconds BETWEEN 0 AND status_known_seconds),

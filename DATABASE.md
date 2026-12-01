@@ -43,7 +43,7 @@ count, not an average.
 | `water_pressure` | Average CH water pressure in bar, ID 18. Last known pressure is carried when no new reading arrives; unknown until first established. |
 | `modulation` | Reported relative modulation level, percent, ID 17. It is distinct from maximum-modulation setting ID 14. |
 | `status` | Bitwise OR of all valid boiler READ_ACK data-ID-0 payloads observed in this minute plus the state carried into the minute (until replaced). Full unsigned 16-bit word: controller flags in the high byte and boiler flags in the low byte. NULL means no status has yet been established; zero means all bits clear in the known states of this minute. |
-| `boiler_output_kw` | Stored generated estimate: `0.5 + modulation * 16.5 / 100`, in kW, using the user's nominal 17 kW output model. NULL if modulation is unknown. |
+| `boiler_output_kw` | Stored generated minute-average heat-output estimate for a natural-gas Geminox THRi 2–17 at 50/30 °C; flame-duration weighted, kW. NULL if flame coverage or firing modulation is unknown. |
 | `status_known_seconds` | Amount of the minute with known operating state, from 0 to 60 seconds. |
 | `ch_active_seconds` | Known central-heating active duration in that minute. |
 | `dhw_active_seconds` | Known domestic hot-water active duration. |
@@ -58,17 +58,35 @@ is a real value. Inherited values are estimates of continuing state, not new mea
 duration is known, active durations are NULL and coverage is zero. A status
 sample can establish a transition count even if no elapsed interval follows it.
 
-`boiler_output_kw` is calculated automatically by the database from the
-stored modulation mean, so it cannot drift from that mean. For example, 50%
-gives 8.75 kW, 0% gives 0.5 kW and 100% gives 17 kW. It is the minute mean
-of a linear estimate of instantaneous output, not a measured thermal output.
-OpenTherm's relative modulation is not itself a calibrated heat-output
-measurement. The 0.5 kW minimum is a chosen baseline estimate, not a measured
-burner minimum. It applies even when the flame bit is clear; no flame-based zeroing
-is applied. Unknown modulation remains NULL. All streams use this same model.
-On connection, older databases automatically recompute the stored generated
-column, including historical rows, without reimporting logs or resetting
-checkpoints. PostgreSQL locks the table during recomputation; SQLite rebuilds it transactionally.
+`boiler_output_kw` is generated automatically from stored minute data. With full
+status coverage (`status_known_seconds = 60`), it uses:
+
+```text
+(2.6 + modulation * 15.7 / 100) * flame_on_seconds / 60
+```
+
+The firing range is 2.6–18.3 kW, using the natural-gas Geminox THRi 2–17 C
+ratings at 50/30 °C flow/return. OpenTherm ID 17 spans minimum to maximum
+modulation: 0%, 50%, and 100% correspond to estimated firing outputs of
+2.6, 10.45, and 18.3 kW. Flame off for a fully known minute gives zero,
+even with missing or stale modulation. Flame on at 0% for 30 seconds gives
+1.3 kW averaged over the minute. Incomplete status coverage gives NULL;
+missing modulation during a firing minute also gives NULL. A minute's ORed
+`status` flag alone cannot establish flame duration.
+
+This is an approximation: the arithmetic modulation mean includes samples
+outside flame-on intervals and is not time weighted. Multiplying it by flame
+duration cannot reconstruct the exact overlap of modulation and flame. It is
+not measured delivered heat; actual water temperatures and operating conditions
+also affect output. All streams use this model. Energy views divide this
+already duration-weighted minute power by 60; they do not apply flame duration again.
+
+Existing databases automatically recompute historical generated values on the
+next connection without reimporting logs or resetting checkpoints. Historical
+minutes lacking full flame coverage become NULL. PostgreSQL locks the table
+during recomputation; SQLite rebuilds it transactionally. The expression uses
+CASE and arithmetic supported by MySQL generated columns too; no MySQL-specific
+alternative is required. The collector itself supports SQLite and PostgreSQL.
 
 ### Averaging and file boundaries
 
@@ -306,8 +324,9 @@ currently provided.
 Heating-only figures require **CH activity and known DHW-off state**. Total
 consumption requires **CH or DHW activity**. Idle minutes are excluded from
 all power means and energy sums, even if their stored modulation/power is
-nonzero. The minute-level `boiler_output_kw` formula remains unchanged: its
-0.5 kW value at zero modulation contributes only when activity qualifies.
+nonzero. The flame-weighted minute-level estimate contributes only when
+CH/DHW activity qualifies; CH-active without a flame produces zero when
+flame coverage is complete.
 
 Activity is established by the corresponding status bit (CH: `status & 2`,
 DHW: `status & 4`) or a positive `ch_active_seconds` / `dhw_active_seconds`.

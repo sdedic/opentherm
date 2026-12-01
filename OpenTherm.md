@@ -375,21 +375,21 @@ Počet `burner_starts` vzniká z přechodů statusu; není to odečet celoživot
 
 ### Odhad výkonu v databázi
 
-Současný generovaný SQL sloupec `boiler_output_kw` používá dohodnutý
-zjednodušený výpočet `0.5 + modulation * 16.5 / 100`. Tedy 0 % odpovídá
-0,5 kW, 50 % odpovídá 8,75 kW a 100 % odpovídá 17 kW. Jde o odhad podle zvoleného
-modelu, nikoliv měřený okamžitý tepelný výkon a nikoliv přesný fyzikální
-převod významu ID 17. Výchozích 0,5 kW je zvolený základ pro orientační
-odhad spotřeby, nikoliv naměřený minimální výkon hořáku. Výpočet se nenuluje
-podle bitu plamene; neznámá modulace zůstává `NULL`. Při otevření starší
-databáze se automaticky přepočítá i výkon historických řádků, bez nového
-importu logů a bez změny checkpointů.
+Generovaný SQL sloupec `boiler_output_kw` odhaduje průměrný minutový výkon
+kotle Geminox THRi 2–17 C na zemní plyn při teplotách 50/30 °C:
+`(2.6 + modulation * 15.7 / 100) * flame_on_seconds / 60`.
+Při hoření odpovídá 0 % modulace výkonu 2,6 kW a 100 % výkonu 18,3 kW.
+Výpočet vyžaduje `status_known_seconds = 60`. Celá minuta bez plamene má
+nulový výkon i při neznámé nebo přenesené modulaci. Neúplné pokrytí statusu
+nebo neznámá modulace při hoření znamená `NULL`.
 
-Pro jiný model založený na normativním významu relativní modulace by při hoření
-připadal v úvahu vztah `Pmin + (Pmax - Pmin) * modulation / 100`, při
-vypnutém hořáku nula. Vyžadoval by ověřené meze výkonu a časové přiřazení
-stavu plamene k měření; samotný minutový průměr modulace to nezajišťuje.
-Ani takový model nenahrazuje měření dodaného tepla.
+Jde o přibližný odhad: aritmetický minutový průměr modulace zahrnuje i vzorky
+mimo intervaly hoření a není časově vážený. Součin s dobou hoření nenahrazuje
+integraci okamžitého výkonu ani měření dodaného tepla. Energetické pohledy
+již časově vážený minutový výkon dělí 60; dobu hoření znovu nezapočítávají.
+Při otevření starší databáze se automaticky přepočítá i výkon historických
+řádků, bez nového importu logů a bez změny checkpointů. Historické minuty
+bez úplného pokrytí statusu budou mít výkon `NULL`.
 
 ### SQL příklady
 
